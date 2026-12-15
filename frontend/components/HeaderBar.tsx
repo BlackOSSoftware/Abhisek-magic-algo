@@ -1,6 +1,5 @@
 "use client";
 
-import type { ComponentType } from "react";
 import clsx from "clsx";
 import {
   Activity,
@@ -12,6 +11,7 @@ import {
   Unplug,
   Wifi,
   WifiOff,
+  type LucideIcon,
 } from "lucide-react";
 import type { LiveSnapshot } from "@/lib/types";
 
@@ -22,7 +22,7 @@ function StatusChip({
   className,
 }: {
   ok: boolean;
-  icon: ComponentType<{ size?: number; className?: string }>;
+  icon: LucideIcon;
   label: string;
   className?: string;
 }) {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ComponentType } from "react";
+import { useEffect, useState } from "react";
 import clsx from "clsx";
 import {
   Activity,
@@ -20,6 +20,7 @@ import {
   UserRound,
   Wifi,
   XCircle,
+  type LucideIcon,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { LogsModal } from "@/components/LogsModal";
@@ -213,7 +214,7 @@ function SectionTitle({
   icon: Icon,
   title,
 }: {
-  icon: ComponentType<{ size?: number; className?: string }>;
+  icon: LucideIcon;
   title: string;
 }) {
   return (
@@ -233,7 +234,7 @@ function StatusTile({
   ok,
   className,
 }: {
-  icon: ComponentType<{ size?: number; className?: string }>;
+  icon: LucideIcon;
   label: string;
   value: string;
   ok: boolean;
@@ -267,12 +268,12 @@ function OptionGroup({
   title,
   options,
 }: {
-  icon: ComponentType<{ size?: number; className?: string }>;
+  icon: LucideIcon;
   title: string;
   options: {
     key: string;
     label: string;
-    icon: ComponentType<{ size?: number; className?: string }>;
+    icon: LucideIcon;
     active: boolean;
     onSelect: () => void;
   }[];
@@ -316,7 +317,7 @@ function ThemeCard({
   onClick,
 }: {
   active: boolean;
-  icon: ComponentType<{ size?: number; className?: string }>;
+  icon: LucideIcon;
   title: string;
   subtitle: string;
   onClick: () => void;

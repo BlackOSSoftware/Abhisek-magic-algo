@@ -170,14 +170,14 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       // Force Asia/Kolkata — do not use browser local TZ (often UTC on this PC)
       localization: {
         locale: "en-IN",
-        timeFormatter: (t) => formatIst(t as number),
+        timeFormatter: (t: Time) => formatIst(t as number),
       },
       timeScale: {
         borderVisible: false,
         timeVisible: true,
         secondsVisible: false,
-        tickMarkFormatter: (t, tickMarkType) =>
-          formatIstTick(t as number, tickMarkType as number),
+        tickMarkFormatter: (t: Time, tickMarkType: number) =>
+          formatIstTick(t as number, tickMarkType),
       },
       height: Math.max(el.clientHeight || 420, 320),
       width: Math.max(el.clientWidth || 600, 200),

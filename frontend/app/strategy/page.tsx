@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import {
   ArrowDownCircle,
@@ -15,6 +15,7 @@ import {
   Shield,
   SlidersHorizontal,
   Target,
+  type LucideIcon,
 } from "lucide-react";
 import { Loader } from "@/components/Loader";
 import { api } from "@/lib/api";
@@ -498,7 +499,7 @@ function Card({
   title,
   children,
 }: {
-  icon: ComponentType<{ size?: number; className?: string }>;
+  icon: LucideIcon;
   title: string;
   children: ReactNode;
 }) {
