@@ -1,4 +1,4 @@
-param(
+﻿param(
   [Parameter(Mandatory = $true)]
   [int]$LauncherPid,
 
@@ -116,16 +116,18 @@ while ($true) {
     $browserSeen = $true
   }
 
+  # Launcher console closed (X / taskkill) → always tear down API+UI.
+  # Do not wait for Chrome; orphans were left running when only the CMD died.
+  if (-not $launcherAlive) {
+    break
+  }
+
   if ($browserSeen -and -not $browserOpen) {
     Start-Sleep -Seconds 2
     $browserOpen = (Test-AlgoBrowserWindowOpen) -or (Test-AlgoBrowserProcessAlive)
     if (-not $browserOpen) {
       break
     }
-  }
-
-  if (-not $launcherAlive -and -not $browserOpen) {
-    break
   }
 
   Start-Sleep -Seconds 1
