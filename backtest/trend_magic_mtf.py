@@ -605,6 +605,23 @@ def run_red_candle_backtest(
                         close_position(p, o, "STEP", t, ts)
                     positions[:] = [p for p in positions if p["side"] != adverse_side]
 
+        # Opposite candle after arm → miss / cancel unfilled pending
+        # (BUY then red, SELL then green). Skip if this bar already touched level.
+        for side in (1, -1):
+            p = pend[side]
+            if p == -1 or i <= p["i"]:
+                continue
+            level = p["level"]
+            touched = (h >= level) if side == 1 else (l <= level)
+            if touched:
+                continue
+            opposite = (side == 1 and red[i]) or (side == -1 and closes[i] > opens[i])
+            if not opposite:
+                continue
+            if last_arm_px[side] is not None and abs(float(last_arm_px[side]) - float(level)) < 1e-9:
+                last_arm_px[side] = last_entry[side]
+            pend[side] = -1
+
         # Intrabar SL / TP.
         keep = []
         for pos in positions:

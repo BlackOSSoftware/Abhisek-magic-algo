@@ -208,10 +208,6 @@ class LiveStrategy:
         if st.day_key != day_key:
             st.reset_day(day_key)
 
-        # Pending stays until FILL or adverse STEP — same as backtest.
-        # Do NOT time-expire or cancel just because close dipped under Magic;
-        # missed breakout target must keep the stop working at that level.
-
         # Adverse STEP first (uses open as exit price)
         for adverse_side, event in ((-1, step_up), (1, step_dn)):
             if not event:
@@ -224,6 +220,31 @@ class LiveStrategy:
             if any(leg.side == adverse_side for leg in st.legs):
                 d.step_close_sides.append(adverse_side)
                 d.step_exit_price = float(open_)
+
+        # Opposite candle after arm = setup invalidated → cancel pending (missed).
+        # BUY arm (green) then a later RED close → drop BUY stop.
+        # SELL arm (red) then a later GREEN close → drop SELL stop.
+        # If this bar already touched the level, leave it for fill/sync (do not expire).
+        for side in (1, -1):
+            p = st.pending.get(side)
+            if p is None:
+                continue
+            if int(p.bar_ts) >= int(bar_ts):
+                continue
+            touched = (high >= float(p.level)) if side == 1 else (low <= float(p.level))
+            if touched:
+                continue
+            opposite = (side == 1 and close < open_) or (side == -1 and close > open_)
+            if not opposite:
+                continue
+            p.missed = True
+            # Allow re-arm in same zone after a true miss
+            ref = st.last_arm_px.get(side)
+            if ref is not None and abs(float(ref) - float(p.level)) < 1e-9:
+                st.last_arm_px[side] = st.last_entry.get(side)
+            d.clear_pending_sides.append(side)
+            d.expired_pendings.append(p)
+            st.pending[side] = None
 
         # Update day H/L
         if high > st.day_high:
@@ -329,11 +350,11 @@ class LiveStrategy:
             if p is None:
                 continue
 
-            # Live: MT5 stop stays until fill or STEP — fill via broker sync
+            # Live: MT5 stop stays until fill, opposite-candle miss, or STEP — fill via broker sync
             if self.use_broker_pending:
                 continue
 
-            # Sim: keep pending until price hits level (no time-expire — same as backtest)
+            # Sim: keep pending until price hits level (miss/STEP handled on closed bar)
             level = p.level
             hit = (h >= level) if side == 1 else (l <= level)
             if not hit:

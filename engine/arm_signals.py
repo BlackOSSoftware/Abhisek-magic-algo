@@ -136,7 +136,7 @@ def strategy_arm_flags(
     for i in range(n):
         h, l, o = float(highs[i]), float(lows[i]), float(opens[i])
 
-        # 1) Fill standing pendings when price hits level (no time-expire — same as backtest)
+        # 1) Fill standing pendings when price hits level
         for side in (1, -1):
             p = pend[side]
             if p is None:
@@ -152,11 +152,29 @@ def strategy_arm_flags(
             last_px[side] = float(fill)
             pend[side] = None
 
-        # 2) Adverse step → cancel that side pending + reset gap ref
+        # 2) Adverse step → cancel that side pending
         if step_up[i]:
             pend[-1] = None
         if step_dn[i]:
             pend[1] = None
+
+        # 2b) Opposite candle after arm → miss / cancel (BUY+red, SELL+green)
+        for side in (1, -1):
+            p = pend[side]
+            if p is None:
+                continue
+            sig_i, level = p
+            if i <= sig_i:
+                continue
+            touched = (h >= level) if side == 1 else (l <= level)
+            if touched:
+                continue
+            opposite = (side == 1 and bool(red[i])) or (side == -1 and closes[i] > opens[i])
+            if not opposite:
+                continue
+            if last_px[side] is not None and abs(float(last_px[side]) - float(level)) < 1e-9:
+                last_px[side] = None
+            pend[side] = None
 
         prev_leg = leg_dir
         leg_dir = update_leg_dir(leg_dir, bool(step_up[i]), bool(step_dn[i]))
