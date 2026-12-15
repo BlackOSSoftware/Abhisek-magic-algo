@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/*.db
+data/*.db-*
+data/backups/
+.trader-run/
+frontend/node_modules/
+frontend/.next/
+*.log
+.DS_Store

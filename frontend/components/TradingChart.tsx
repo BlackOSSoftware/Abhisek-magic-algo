@@ -1,0 +1,585 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import {
+  createChart,
+  LineType,
+  type IChartApi,
+  type ISeriesApi,
+  type CandlestickData,
+  type LineData,
+  type LogicalRange,
+  type Time,
+  type UTCTimestamp,
+} from "lightweight-charts";
+import { Minus, Plus } from "lucide-react";
+import { Loader } from "@/components/Loader";
+import { api } from "@/lib/api";
+import { formatIst, formatIstTick } from "@/lib/istTime";
+import type { Candle } from "@/lib/types";
+import { useLiveContext } from "@/lib/LiveContext";
+
+const TFS = ["M1", "M5", "M15", "M30", "H1", "H4", "D1"] as const;
+
+/** Same colors as backtest chart (`trend_magic_mtf._line`). */
+const MAGIC_BULL = "#2962FF";
+const MAGIC_BEAR = "#FF5252";
+const CANDLE_UP = "#1a7f4b";
+const CANDLE_DOWN = "#c62828";
+
+function asUtc(t: number): UTCTimestamp {
+  return Math.floor(Number(t)) as UTCTimestamp;
+}
+
+/**
+ * One Magic step line with per-point color (bull=blue, bear=red).
+ */
+function magicLineFromRows(rows: Candle[]): { data: LineData[]; lastBuy: boolean } {
+  const data: LineData[] = [];
+  let prev: number | null = null;
+  let side = true;
+
+  for (const r of rows) {
+    if (r.magic_trend == null || !Number.isFinite(Number(r.magic_trend))) continue;
+    const value = Number(r.magic_trend);
+    if (typeof r.is_bull === "boolean") {
+      side = r.is_bull;
+    } else if (prev != null) {
+      if (value > prev) side = true;
+      else if (value < prev) side = false;
+    }
+    data.push({
+      time: asUtc(r.time),
+      value,
+      color: side ? MAGIC_BULL : MAGIC_BEAR,
+    });
+    prev = value;
+  }
+  return { data, lastBuy: side };
+}
+
+type ChartMark = {
+  time: Time;
+  position: "belowBar" | "aboveBar";
+  color: string;
+  shape: "arrowUp" | "arrowDown" | "square" | "circle";
+  text: string;
+};
+
+/**
+ * Only strict strategy ARM flags from chart candles (gap + expire already applied server-side).
+ * No trade history / DB signal spam on the chart.
+ */
+function strategyArmMarkers(rows: Candle[]): ChartMark[] {
+  const marks: ChartMark[] = [];
+  const closed = rows.length > 1 ? rows.slice(0, -1) : rows;
+  for (const r of closed) {
+    const magic = r.magic_trend;
+    if (magic == null || !Number.isFinite(Number(magic))) continue;
+    const m = Number(magic);
+
+    if (
+      r.buy_signal &&
+      r.is_bull === true &&
+      r.close > r.open &&
+      r.close > m
+    ) {
+      marks.push({
+        time: asUtc(r.time) as Time,
+        position: "belowBar",
+        color: CANDLE_UP,
+        shape: "arrowUp",
+        text: "BUY",
+      });
+    }
+    if (
+      r.sell_signal &&
+      r.is_bull === false &&
+      r.close < r.open &&
+      r.close < m
+    ) {
+      marks.push({
+        time: asUtc(r.time) as Time,
+        position: "aboveBar",
+        color: CANDLE_DOWN,
+        shape: "arrowDown",
+        text: "SELL",
+      });
+    }
+  }
+  return marks;
+}
+
+export function TradingChart(_props?: { refreshKey?: number }) {
+  const { snap } = useLiveContext();
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const magicRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const pendingBuyRef = useRef<ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null>(null);
+  const pendingSellRef = useRef<ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null>(null);
+  const gapBuyRef = useRef<ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null>(null);
+  const gapSellRef = useRef<ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null>(null);
+  const autoScrollRef = useRef(true);
+  const rangeRef = useRef<LogicalRange | null>(null);
+  const [tf, setTf] = useState<(typeof TFS)[number]>("M1");
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [barCount, setBarCount] = useState(0);
+  const [buySide, setBuySide] = useState(true);
+  const [chartReady, setChartReady] = useState(false);
+  const [ohlc, setOhlc] = useState<{ o: number; h: number; l: number; c: number } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const lineKeyRef = useRef("");
+
+  function resizeChart() {
+    if (!wrapRef.current || !chartRef.current) return;
+    const w = Math.max(wrapRef.current.clientWidth, 200);
+    const h = Math.max(wrapRef.current.clientHeight, 280);
+    chartRef.current.applyOptions({ width: w, height: h });
+  }
+
+  function paintOhlc(bar: { open: number; high: number; low: number; close: number }) {
+    setOhlc({
+      o: Number(bar.open),
+      h: Number(bar.high),
+      l: Number(bar.low),
+      c: Number(bar.close),
+    });
+  }
+
+  useEffect(() => {
+    autoScrollRef.current = autoScroll;
+  }, [autoScroll]);
+
+  useEffect(() => {
+    if (!wrapRef.current) return;
+    const el = wrapRef.current;
+    const chart = createChart(el, {
+      layout: {
+        background: { color: "transparent" },
+        textColor:
+          getComputedStyle(document.documentElement).getPropertyValue("--muted").trim() ||
+          "#6b6b6b",
+      },
+      grid: {
+        vertLines: { color: "rgba(127,127,127,0.12)" },
+        horzLines: { color: "rgba(127,127,127,0.12)" },
+      },
+      crosshair: { mode: 1 },
+      rightPriceScale: { borderVisible: false },
+      // Force Asia/Kolkata — do not use browser local TZ (often UTC on this PC)
+      localization: {
+        locale: "en-IN",
+        timeFormatter: (t) => formatIst(t as number),
+      },
+      timeScale: {
+        borderVisible: false,
+        timeVisible: true,
+        secondsVisible: false,
+        tickMarkFormatter: (t, tickMarkType) =>
+          formatIstTick(t as number, tickMarkType as number),
+      },
+      height: Math.max(el.clientHeight || 420, 320),
+      width: Math.max(el.clientWidth || 600, 200),
+    });
+    const candles = chart.addCandlestickSeries({
+      upColor: CANDLE_UP,
+      downColor: CANDLE_DOWN,
+      borderVisible: false,
+      wickUpColor: CANDLE_UP,
+      wickDownColor: CANDLE_DOWN,
+      priceLineVisible: true,
+      lastValueVisible: true,
+    });
+    const magic = chart.addLineSeries({
+      lineWidth: 2,
+      lineType: LineType.WithSteps,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+      color: MAGIC_BULL,
+      title: "1M Magic",
+    });
+    chartRef.current = chart;
+    candleRef.current = candles;
+    magicRef.current = magic;
+    // Defer ready until layout has real size (0×0 first paint breaks setData visibility)
+    requestAnimationFrame(() => {
+      resizeChart();
+      setChartReady(true);
+    });
+
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (range) rangeRef.current = range;
+    });
+
+    chart.subscribeCrosshairMove((param) => {
+      const series = candleRef.current;
+      if (!series || !param?.time || !param.seriesData) return;
+      const bar = param.seriesData.get(series) as
+        | { open?: number; high?: number; low?: number; close?: number }
+        | undefined;
+      if (
+        bar &&
+        Number.isFinite(bar.open) &&
+        Number.isFinite(bar.high) &&
+        Number.isFinite(bar.low) &&
+        Number.isFinite(bar.close)
+      ) {
+        paintOhlc({
+          open: Number(bar.open),
+          high: Number(bar.high),
+          low: Number(bar.low),
+          close: Number(bar.close),
+        });
+      }
+    });
+
+    const stopFollow = () => {
+      if (!autoScrollRef.current) return;
+      autoScrollRef.current = false;
+      setAutoScroll(false);
+    };
+    el.addEventListener("wheel", stopFollow, { passive: true });
+    el.addEventListener("pointerdown", stopFollow);
+
+    const ro = new ResizeObserver(() => resizeChart());
+    ro.observe(el);
+
+    return () => {
+      el.removeEventListener("wheel", stopFollow);
+      el.removeEventListener("pointerdown", stopFollow);
+      ro.disconnect();
+      setChartReady(false);
+      chart.remove();
+      chartRef.current = null;
+      candleRef.current = null;
+      magicRef.current = null;
+      pendingBuyRef.current = null;
+      pendingSellRef.current = null;
+      gapBuyRef.current = null;
+      gapSellRef.current = null;
+    };
+  }, []);
+
+  // Breakout + gap lines — only when prices actually change (WS spam was breaking scale)
+  useEffect(() => {
+    const series = candleRef.current;
+    if (!chartReady || !series || barCount < 1) return;
+
+    const breakouts =
+      snap.breakout_levels && snap.breakout_levels.length > 0
+        ? snap.breakout_levels
+        : (snap.pending || []).map((p) => ({
+            side: p.side,
+            level: p.level,
+            kind: "armed",
+          }));
+    const gaps = snap.gap_levels || [];
+    const key = JSON.stringify({
+      b: breakouts.map((p) => [p.side, Number(p.level).toFixed(2), p.kind]),
+      g: gaps.map((g) => [g.side, Number(g.level).toFixed(2)]),
+    });
+    if (key === lineKeyRef.current) return;
+    lineKeyRef.current = key;
+
+    const clearLine = (ref: {
+      current: ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null;
+    }) => {
+      if (!ref.current) return;
+      try {
+        series.removePriceLine(ref.current);
+      } catch {
+        /* ignore */
+      }
+      ref.current = null;
+    };
+
+    clearLine(pendingBuyRef);
+    clearLine(pendingSellRef);
+    clearLine(gapBuyRef);
+    clearLine(gapSellRef);
+
+    const addLine = (
+      ref: { current: ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null },
+      price: number,
+      opts: { color: string; lineStyle: number; title: string }
+    ) => {
+      if (!Number.isFinite(price) || price <= 0) return;
+      ref.current = series.createPriceLine({
+        price,
+        color: opts.color,
+        lineWidth: 2,
+        lineStyle: opts.lineStyle,
+        axisLabelVisible: true,
+        title: opts.title,
+      });
+    };
+
+    for (const p of breakouts) {
+      const armed = p.kind === "armed";
+      if (p.side === "BUY") {
+        addLine(pendingBuyRef, p.level, {
+          color: CANDLE_UP,
+          lineStyle: armed ? 0 : 2,
+          title: armed ? "Breakout BUY" : "Watch BUY",
+        });
+      } else if (p.side === "SELL") {
+        addLine(pendingSellRef, p.level, {
+          color: CANDLE_DOWN,
+          lineStyle: armed ? 0 : 2,
+          title: armed ? "Breakout SELL" : "Watch SELL",
+        });
+      }
+    }
+    for (const g of gaps) {
+      if (g.side === "BUY") {
+        addLine(gapBuyRef, g.level, { color: "#16a34a", lineStyle: 2, title: "Gap BUY" });
+      } else if (g.side === "SELL") {
+        addLine(gapSellRef, g.level, { color: "#dc2626", lineStyle: 2, title: "Gap SELL" });
+      }
+    }
+    // Price lines can skew the scale — keep candles in view
+    series.priceScale().applyOptions({ autoScale: true });
+  }, [chartReady, barCount, snap.pending, snap.breakout_levels, snap.gap_levels]);
+
+  useEffect(() => {
+    let alive = true;
+    let loading = false;
+
+    async function load() {
+      // Do not cancel in-flight loads on every WS snapshot — that left the chart
+      // stuck on "Loading chart from MT5…" forever (refreshKey thrashed the effect).
+      if (loading) return;
+      if (!chartReady || !candleRef.current || !chartRef.current) return;
+      loading = true;
+      try {
+        const res = await api.chartTail(500, tf);
+        if (!alive || !candleRef.current || !chartRef.current) return;
+
+        // Ascending unique times required by lightweight-charts
+        const byTime = new Map<number, Candle>();
+        for (const r of (res.candles || []) as Candle[]) {
+          if (!r || !Number.isFinite(r.time) || !Number.isFinite(r.open)) continue;
+          if (!Number.isFinite(r.high) || !Number.isFinite(r.low) || !Number.isFinite(r.close)) {
+            continue;
+          }
+          byTime.set(Math.floor(Number(r.time)), r);
+        }
+        const rows = [...byTime.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([, r]) => r);
+
+        setBarCount(rows.length);
+        if (!rows.length) {
+          candleRef.current.setData([]);
+          magicRef.current?.setData([]);
+          candleRef.current.setMarkers([]);
+          setOhlc(null);
+          return;
+        }
+
+        const prevRange = chartRef.current.timeScale().getVisibleLogicalRange();
+
+        const cdata: CandlestickData[] = rows.map((r) => ({
+          time: asUtc(r.time),
+          open: Number(r.open),
+          high: Number(r.high),
+          low: Number(r.low),
+          close: Number(r.close),
+        }));
+        resizeChart();
+        candleRef.current.setData(cdata);
+        const last = rows[rows.length - 1];
+        paintOhlc(last);
+        setLoadError(null);
+
+        // Fit candles first — before magic/markers/lines (avoids empty scale)
+        candleRef.current.priceScale().applyOptions({ autoScale: true });
+        if (autoScrollRef.current) {
+          chartRef.current.timeScale().fitContent();
+          const n = cdata.length;
+          chartRef.current.timeScale().setVisibleLogicalRange({
+            from: Math.max(0, n - 80),
+            to: n + 2,
+          });
+        } else if (prevRange) {
+          chartRef.current.timeScale().setVisibleLogicalRange(prevRange);
+        } else {
+          chartRef.current.timeScale().fitContent();
+        }
+
+        if (tf === "M1" && magicRef.current) {
+          try {
+            const { data, lastBuy } = magicLineFromRows(rows);
+            // Per-point color: bull=#2962FF blue, bear=#FF5252 red (same as backtest)
+            magicRef.current.setData(data);
+            setBuySide(lastBuy);
+            candleRef.current.setMarkers(strategyArmMarkers(rows));
+          } catch (e) {
+            console.error("magic/markers failed", e);
+          }
+        } else if (magicRef.current) {
+          magicRef.current.setData([]);
+          candleRef.current.setMarkers([]);
+        }
+
+        // Second frame: size can settle after flex layout — redraw + refit
+        requestAnimationFrame(() => {
+          if (!alive || !chartRef.current || !candleRef.current) return;
+          resizeChart();
+          candleRef.current.priceScale().applyOptions({ autoScale: true });
+          if (autoScrollRef.current) {
+            const n = cdata.length;
+            chartRef.current.timeScale().setVisibleLogicalRange({
+              from: Math.max(0, n - 80),
+              to: n + 2,
+            });
+          }
+        });
+      } catch (err) {
+        console.error("chart load failed", err);
+        if (alive) setLoadError(err instanceof Error ? err.message : "Chart load failed");
+      } finally {
+        loading = false;
+      }
+    }
+
+    // Wait one frame so chart refs exist after mount / Strict Mode remount
+    const boot = window.setTimeout(load, 50);
+    const id = window.setInterval(load, tf === "M1" ? 5000 : 15000);
+    return () => {
+      alive = false;
+      window.clearTimeout(boot);
+      window.clearInterval(id);
+    };
+  }, [tf, chartReady]); // refreshKey intentionally NOT here — polling updates the chart
+
+  function zoomBy(factor: number) {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const ts = chart.timeScale();
+    const range = ts.getVisibleLogicalRange();
+    if (!range) return;
+    const mid = (range.from + range.to) / 2;
+    const half = ((range.to - range.from) / 2) * factor;
+    ts.setVisibleLogicalRange({ from: mid - half, to: mid + half });
+    autoScrollRef.current = false;
+    setAutoScroll(false);
+  }
+
+  return (
+    <div className="flex flex-col h-full min-h-[420px] bg-panel border border-border rounded">
+      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-2 border-b border-border text-xs">
+        <div className="flex items-center gap-1 overflow-x-auto max-w-full">
+          {TFS.map((t) => (
+            <button
+              key={t}
+              onClick={() => setTf(t)}
+              className={`px-2 py-1 rounded shrink-0 ${tf === t ? "bg-accent/20 text-accent" : "text-muted"}`}
+            >
+              {t}
+            </button>
+          ))}
+        </div>
+        {tf === "M1" ? (
+          <span
+            className={`px-2 py-0.5 rounded font-medium ${
+              buySide ? "bg-up/15 text-up" : "bg-down/15 text-down"
+            }`}
+          >
+            Magic: {buySide ? "bull / BUY" : "bear / SELL"}
+          </span>
+        ) : (
+          <span className="px-2 py-0.5 rounded text-muted bg-black/5 dark:bg-white/5">
+            Monitor {tf} (no Magic)
+          </span>
+        )}
+        <span className="px-2 py-0.5 rounded bg-black/5 dark:bg-white/5 text-muted">
+          IST
+        </span>
+        <span className="text-muted ml-1 tabular">
+          {snap.bid != null && snap.ask != null
+            ? `${snap.bid.toFixed(2)} / ${snap.ask.toFixed(2)}`
+            : "No tick"}
+          {barCount > 0 ? ` · ${barCount} bars` : ""}
+        </span>
+        {ohlc ? (
+          <span className="ml-2 tabular text-[11px] sm:text-xs font-medium text-[var(--text)]">
+            O <span className="text-muted">{ohlc.o.toFixed(2)}</span>
+            {" · "}H <span className="text-muted">{ohlc.h.toFixed(2)}</span>
+            {" · "}L <span className="text-muted">{ohlc.l.toFixed(2)}</span>
+            {" · "}C{" "}
+            <span className={ohlc.c >= ohlc.o ? "text-up" : "text-down"}>{ohlc.c.toFixed(2)}</span>
+          </span>
+        ) : (
+          <span className="ml-2 text-muted text-[11px]">OHLC —</span>
+        )}
+        <div className="ml-auto flex gap-2 shrink-0">
+          <button
+            className="text-muted"
+            onClick={() => {
+              resizeChart();
+              candleRef.current?.priceScale().applyOptions({ autoScale: true });
+              chartRef.current?.timeScale().fitContent();
+              chartRef.current?.timeScale().scrollToRealTime();
+              autoScrollRef.current = true;
+              setAutoScroll(true);
+            }}
+          >
+            Reset
+          </button>
+          <button
+            className="text-muted"
+            onClick={() => {
+              const next = !autoScroll;
+              autoScrollRef.current = next;
+              setAutoScroll(next);
+              if (next) chartRef.current?.timeScale().scrollToRealTime();
+            }}
+          >
+            Auto {autoScroll ? "ON" : "OFF"}
+          </button>
+        </div>
+      </div>
+
+      <div className="relative flex-1 w-full min-h-[360px]">
+        <div ref={wrapRef} className="absolute inset-0" />
+
+        {barCount === 0 && !loadError && (
+          <div className="absolute inset-0 z-[5] flex items-center justify-center pointer-events-none">
+            <Loader size={0.85} label="Loading chart from MT5…" />
+          </div>
+        )}
+        {loadError && barCount === 0 && (
+          <div className="absolute inset-0 z-[5] flex items-center justify-center">
+            <div className="text-sm text-down max-w-md text-center px-4">{loadError}</div>
+          </div>
+        )}
+
+        <div className="pointer-events-none absolute inset-x-0 bottom-10 z-10 flex justify-center">
+          <div className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-border bg-panel/95 shadow-md backdrop-blur-sm px-1 py-1">
+            <button
+              type="button"
+              aria-label="Zoom out"
+              title="Zoom out"
+              onClick={() => zoomBy(1.25)}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full text-[var(--text)] hover:bg-black/5 dark:hover:bg-white/10"
+            >
+              <Minus size={16} strokeWidth={2.25} />
+            </button>
+            <button
+              type="button"
+              aria-label="Zoom in"
+              title="Zoom in"
+              onClick={() => zoomBy(0.8)}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full text-[var(--text)] hover:bg-black/5 dark:hover:bg-white/10"
+            >
+              <Plus size={16} strokeWidth={2.25} />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

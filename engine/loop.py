@@ -1,0 +1,1656 @@
+"""
+Main live loop — tick / M1 close / control poll.
+Hot path: no DB awaits, no HTTP, snapshot fire-and-forget.
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+import pandas as pd
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from engine.broker_mt5 import BrokerMT5
+from engine.control import ControlChannel
+from engine.magic import MagicIncremental
+from engine.publisher import SnapshotPublisher
+from engine.risk import RiskGate, RiskLimits
+from engine.session import ist_day_key, session_active
+from engine.state import LiveState
+from engine.strategy import LiveStrategy
+from shared.config import Settings, load_settings
+from shared.types import EngineStatus, OpenLeg, PendingLevel
+from store.writer import EventWriter
+
+
+class LiveEngine:
+    def __init__(
+        self,
+        settings: Optional[Settings] = None,
+        control: Optional[ControlChannel] = None,
+        publisher: Optional[SnapshotPublisher] = None,
+        writer: Optional[EventWriter] = None,
+        state: Optional[LiveState] = None,
+    ):
+        self.settings = settings or load_settings()
+        self.control = control or ControlChannel()
+        self.publisher = publisher or SnapshotPublisher(self.settings.redis_url)
+        self.state = state or LiveState()
+        self.writer = writer
+        self.broker = BrokerMT5(path=self.settings.mt5_path, magic=self.settings.magic)
+        self.magic = MagicIncremental(
+            cci_period=self.settings.cci_period,
+            atr_period=self.settings.atr_period,
+            atr_multiplier=self.settings.atr_multiplier,
+        )
+        self.strategy = LiveStrategy(
+            reentry_gap=self.settings.reentry_gap,
+            profit_target=self.settings.profit_target,
+            lot=self.settings.lot,
+            buy_lot=getattr(self.settings, "buy_lot", self.settings.lot),
+            sell_lot=getattr(self.settings, "sell_lot", self.settings.lot),
+            point_value=self.settings.point_value,
+            max_buy_legs=self.settings.max_buy_legs,
+            max_sell_legs=self.settings.max_sell_legs,
+            buy_enable=self.settings.buy_enable,
+            sell_enable=self.settings.sell_enable,
+            buy_sl_mode=self.settings.buy_sl_mode,
+            sell_sl_mode=self.settings.sell_sl_mode,
+            buy_sl_manual=self.settings.buy_sl_manual,
+            sell_sl_manual=self.settings.sell_sl_manual,
+            tp_mode=self.settings.tp_mode,
+            tp_manual_price=self.settings.tp_manual_price,
+            pending_expire_bars=getattr(self.settings, "pending_expire_bars", 1),
+            use_broker_pending=not bool(self.settings.sim_mode),
+        )
+        self.risk = RiskGate(
+            RiskLimits(
+                max_buy_legs=self.settings.max_buy_legs,
+                max_sell_legs=self.settings.max_sell_legs,
+            )
+        )
+        self._thread: Optional[threading.Thread] = None
+        self._feed_thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._feed_stop = threading.Event()
+        self._last_m1_ts: Optional[int] = None
+        self._broker_offset = 0.0
+        self._paused = False
+        self._chart_cache: Optional[pd.DataFrame] = None
+        self._last_chart_refresh = 0.0
+        self._last_refill_ts: dict[int, float] = {1: 0.0, -1: 0.0}
+        self._last_reconcile = 0.0
+        self._leg_miss_counts: dict[int, int] = {}
+        # Feed thread + trading loop both mutate strategy.state / place orders
+        self._state_lock = threading.RLock()
+
+    # ── lifecycle ─────────────────────────────────────────────
+
+    def start_market_feed(self) -> None:
+        """Always-on MT5 tick + chart refresh (even when trading STOPPED)."""
+        if self._feed_thread and self._feed_thread.is_alive():
+            return
+        self._feed_stop.clear()
+        self._feed_thread = threading.Thread(
+            target=self._market_feed_loop, name="market-feed", daemon=True
+        )
+        self._feed_thread.start()
+
+    def start_background(self) -> None:
+        self.start_market_feed()
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self.run, name="live-engine", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        self._feed_stop.set()
+        if self._thread:
+            self._thread.join(timeout=timeout)
+        if self._feed_thread:
+            self._feed_thread.join(timeout=min(2.0, timeout))
+
+    def _market_feed_loop(self) -> None:
+        """Poll ticks ~5Hz and M1 chart ~2s — powers header + chart while idle."""
+        while not self._feed_stop.is_set():
+            try:
+                if self.ensure_market_data():
+                    now = time.time()
+                    # Refresh chart cache periodically so UI sees new candles
+                    if now - self._last_chart_refresh >= 2.0:
+                        self._last_chart_refresh = now
+                        try:
+                            df = self.broker.copy_rates_m1(bars=500)
+                            if self._broker_offset:
+                                df = df.copy()
+                                df["time"] = pd.to_datetime(df["time"], utc=True) + pd.Timedelta(
+                                    hours=self._broker_offset
+                                )
+                            with self._state_lock:
+                                if len(df) >= 2:
+                                    closed = df.iloc[:-1]
+                                    self._chart_cache = closed.tail(500).copy()
+                                    # Watch breakout = last closed bar high/low
+                                    self.strategy.state.prev_high = float(closed.iloc[-1]["high"])
+                                    self.strategy.state.prev_low = float(closed.iloc[-1]["low"])
+                                # keep day extremes + magic side fresh for UI
+                                if self._chart_cache is not None and not self._chart_cache.empty:
+                                    times = pd.to_datetime(self._chart_cache["time"], utc=True)
+                                    days = times.dt.tz_convert("Asia/Kolkata").dt.strftime("%Y-%m-%d")
+                                    day = str(days.iloc[-1])
+                                    today = self._chart_cache[days == day]
+                                    if len(today):
+                                        # Must reset_day on IST rollover — assigning day_key
+                                        # alone skipped strategy.reset_day and froze counters.
+                                        if self.strategy.state.day_key != day:
+                                            self.strategy.state.reset_day(day)
+                                            try:
+                                                self._restore_today_stats_from_db()
+                                            except Exception:
+                                                pass
+                                        self.strategy.state.day_high = float(today["high"].max())
+                                        self.strategy.state.day_low = float(today["low"].min())
+                                        self.state.update(
+                                            day_key=day,
+                                            day_high=self.strategy.state.day_high,
+                                            day_low=self.strategy.state.day_low,
+                                            today_pnl=round(self.strategy.state.today_pnl, 2),
+                                            signals_today=self.strategy.state.signals_today,
+                                        )
+                                    try:
+                                        from engine.magic import compute_full
+
+                                        tip = compute_full(
+                                            self._chart_cache.tail(80),
+                                            cci_period=self.settings.cci_period,
+                                            atr_multiplier=self.settings.atr_multiplier,
+                                            atr_period=self.settings.atr_period,
+                                        )
+                                        last = tip.iloc[-1]
+                                        if pd.notna(last.get("magic_trend")):
+                                            is_bull = bool(last["is_bull"])
+                                            # leg_dir follows LAST STEP, not CCI is_bull
+                                            # (is_bull alone caused false buy/sell arms)
+                                            import numpy as np
+
+                                            mag = tip["magic_trend"].to_numpy(dtype=float)
+                                            leg_dir = 0
+                                            for i in range(1, len(mag)):
+                                                if not (
+                                                    np.isfinite(mag[i]) and np.isfinite(mag[i - 1])
+                                                ):
+                                                    continue
+                                                if mag[i] > mag[i - 1]:
+                                                    leg_dir = 1
+                                                elif mag[i] < mag[i - 1]:
+                                                    leg_dir = -1
+                                            self.state.update(
+                                                magic_trend=float(last["magic_trend"]),
+                                                is_bull=is_bull,
+                                                leg_dir=leg_dir,
+                                            )
+                                            self.strategy.state.magic = float(last["magic_trend"])
+                                            self.strategy.state.is_bull = is_bull
+                                            if leg_dir != 0:
+                                                self.strategy.state.leg_dir = leg_dir
+                                    except Exception:
+                                        pass
+                        except Exception:
+                            pass
+                    # Keep open MT5 positions + pendings visible even when algo STOPPED
+                    now_r = time.time()
+                    with self._state_lock:
+                        if now_r - self._last_reconcile >= 1.0:
+                            self._last_reconcile = now_r
+                            self._reconcile_broker_legs()
+                            self._adopt_broker_pendings()
+                        # Always push breakout/gap price lines to UI (even when STOPPED)
+                        self._refresh_state_from_strategy()
+                    self._publish()
+            except Exception as exc:
+                self.state.update(error=str(exc), mt5_connected=False)
+                self._publish()
+            self._feed_stop.wait(0.2)
+
+    def run(self) -> None:
+        self.state.set_engine(EngineStatus.INITIALIZING)
+        self._publish()
+        try:
+            self._bootstrap()
+            self.state.set_engine(EngineStatus.RUNNING)
+            self._emit("engine_start", {"symbol": self.settings.symbol})
+            self._loop()
+        except Exception as exc:
+            self.state.set_engine(EngineStatus.ERROR, error=str(exc))
+            self._emit("engine_error", {"error": str(exc)})
+            self._publish()
+        finally:
+            if self.state.engine != EngineStatus.ERROR:
+                self.state.set_engine(EngineStatus.STOPPED)
+            self._publish()
+
+    def _bootstrap(self) -> None:
+        s = self.settings
+        self.state.update(symbol=s.symbol, magic=s.magic, settings=s.to_public_dict())
+        if s.sim_mode:
+            self.state.update(mt5_connected=False, broker_connected=False)
+            # Warmup empty — sim waits for injected bars in tests
+            return
+
+        if not self.broker.connect():
+            raise RuntimeError(f"MT5 connect failed: {self.broker.last_error}")
+        resolved = self.broker.resolve_symbol(s.symbol)
+        self.state.update(
+            symbol=resolved,
+            mt5_connected=True,
+            broker_connected=True,
+        )
+        acct = self.broker.account_info()
+        if acct:
+            self.state.update(account_login=acct.get("login"))
+
+        # Detect broker clock offset once
+        try:
+            from shared.timezone_utils import detect_mt5_server_utc_offset_hours
+
+            self._broker_offset = detect_mt5_server_utc_offset_hours(resolved)
+        except Exception:
+            self._broker_offset = 0.0
+
+        df = self.broker.copy_rates_m1(bars=1500)
+        if self._broker_offset:
+            df = df.copy()
+            df["time"] = pd.to_datetime(df["time"], utc=True) + pd.Timedelta(hours=self._broker_offset)
+
+        # Drop forming bar (last)
+        if len(df) >= 2:
+            closed = df.iloc[:-1].copy()
+        else:
+            closed = df
+        self.magic.warmup(closed)
+        if len(closed):
+            last = closed.iloc[-1]
+            self._last_m1_ts = int(pd.Timestamp(last["time"]).timestamp())
+            day = ist_day_key(last["time"], 0.0)
+            # rebuild day H/L for today
+            times = pd.to_datetime(closed["time"], utc=True)
+            days = times.dt.tz_convert("Asia/Kolkata").dt.strftime("%Y-%m-%d")
+            today = closed[days == day]
+            if len(today):
+                self.strategy.state.day_key = day
+                self.strategy.state.day_high = float(today["high"].max())
+                self.strategy.state.day_low = float(today["low"].min())
+                self.strategy.state.prev_high = float(closed.iloc[-1]["high"])
+                self.strategy.state.prev_low = float(closed.iloc[-1]["low"])
+            self.strategy.state.magic = self.magic.last_magic
+            self.strategy.state.is_bull = self.magic.last_is_bull
+            if self.magic.last_step_up:
+                self.strategy.state.leg_dir = 1
+            elif self.magic.last_step_dn:
+                self.strategy.state.leg_dir = -1
+
+        # Pull open positions + working stops from MT5 (full stop → restart safe)
+        self._resync_broker_orders(emit=True)
+        self._restore_gap_from_trades()
+        self._restore_today_stats_from_db()
+        self._chart_cache = closed.tail(500).copy()
+        self._refresh_state_from_strategy()
+        self._publish()
+
+    def _loop(self) -> None:
+        poll = max(0.01, self.settings.engine_poll_ms / 1000.0)
+        while not self._stop.is_set():
+            t0 = time.perf_counter()
+            for cmd in self.control.poll():
+                self._handle_command(cmd)
+
+            if self.state.engine in (EngineStatus.STOPPED, EngineStatus.ERROR):
+                time.sleep(poll)
+                continue
+
+            if not self.settings.sim_mode:
+                self._poll_mt5()
+
+            self.state.update(decision_ms=(time.perf_counter() - t0) * 1000.0)
+            # Publish at most ~10 Hz unless something important changed
+            self._publish()
+            elapsed = time.perf_counter() - t0
+            time.sleep(max(0.0, poll - elapsed))
+
+    def _poll_mt5(self) -> None:
+        if not self.broker.ensure():
+            self.state.update(mt5_connected=False, broker_connected=False)
+            if self.settings.auto_reconnect_mt5:
+                self.broker.connect()
+            return
+
+        # M1 rates first so forming bar OHLC can drive stop fills
+        rates = None
+        try:
+            rates = self.broker.copy_rates_m1(bars=5)
+            if self._broker_offset and rates is not None:
+                rates = rates.copy()
+                rates["time"] = pd.to_datetime(rates["time"], utc=True) + pd.Timedelta(
+                    hours=self._broker_offset
+                )
+        except Exception as exc:
+            self.state.update(error=str(exc))
+
+        tick = self.broker.tick()
+        if tick:
+            self.state.update(
+                bid=tick["bid"],
+                ask=tick["ask"],
+                last_tick_ts=time.time(),
+                mt5_connected=True,
+                broker_connected=True,
+            )
+            if not self._paused and self.state.engine == EngineStatus.RUNNING:
+                form_h = form_l = None
+                if rates is not None and len(rates) >= 1:
+                    form_h = float(rates.iloc[-1]["high"])
+                    form_l = float(rates.iloc[-1]["low"])
+                # Same clock as bar_ts (MT5 tick time + broker offset)
+                if tick.get("time"):
+                    now_ts = int(float(tick["time"]) + float(self._broker_offset or 0) * 3600)
+                else:
+                    now_ts = int(time.time())
+                with self._state_lock:
+                    self._on_tick(tick["bid"], tick["ask"], form_h, form_l, now_ts)
+
+        # Drop ghost legs if user closed them manually in MT5
+        now_r = time.time()
+        with self._state_lock:
+            if now_r - self._last_reconcile >= 1.0:
+                self._last_reconcile = now_r
+                self._reconcile_broker_legs()
+
+            if rates is None or len(rates) < 2:
+                return
+            # second last = last closed
+            closed = rates.iloc[-2]
+            bar_ts = int(pd.Timestamp(closed["time"]).timestamp())
+            now = time.time()
+            self.state.update(last_m1_lag_ms=(now - bar_ts) * 1000.0)
+
+            if self._last_m1_ts is None or bar_ts > self._last_m1_ts:
+                self._last_m1_ts = bar_ts
+                self._on_closed_bar(closed)
+
+    def _on_closed_bar(self, bar: pd.Series) -> None:
+        bar_ts = int(pd.Timestamp(bar["time"]).timestamp())
+        o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+        upd = self.magic.update_bar(time_ts=bar_ts, open_=o, high=h, low=l, close=c)
+
+        sh, sm = self.settings.session_start_hm
+        eh, em = self.settings.session_end_hm
+        in_sess = session_active(bar["time"], sh, sm, eh, em, 0.0)
+        day = ist_day_key(bar["time"], 0.0)
+
+        arms_ok = self.risk.allow_new_arms(
+            feed_age_ms=self.state.feed_age_ms,
+            feed_stale_ms=self.settings.feed_stale_ms,
+            today_pnl=self.strategy.state.today_pnl,
+            engine_paused=self._paused or self.state.engine == EngineStatus.PAUSED,
+        )
+
+        decision = self.strategy.on_closed_bar(
+            bar_ts=bar_ts,
+            open_=o,
+            high=h,
+            low=l,
+            close=c,
+            magic=upd["magic"],
+            step_up=upd["step_up"],
+            step_dn=upd["step_dn"],
+            in_session=in_sess,
+            day_key=day,
+            arms_enabled=arms_ok,
+            is_bull=bool(upd.get("is_bull", False)),
+        )
+
+        # STEP closes first
+        for side in decision.step_close_sides:
+            self._close_side(side, reason="STEP", fallback_price=decision.step_exit_price or o)
+
+        for side in decision.clear_pending_sides:
+            self.strategy.state.pending[side] = None
+
+        # Replace pending with a better stack level — cancel broker stop, no EXPIRED
+        for old in getattr(decision, "replaced_pendings", []) or []:
+            self._cancel_broker_pending(old)
+            self._emit(
+                "pending_replaced",
+                {
+                    "side": "BUY" if old.side == 1 else "SELL",
+                    "level": old.level,
+                    "bar_ts": old.bar_ts,
+                },
+            )
+
+        for p in decision.expired_pendings:
+            self._cancel_broker_pending(p)
+            self._emit(
+                "pending_expired",
+                {
+                    "side": "BUY" if p.side == 1 else "SELL",
+                    "level": p.level,
+                    "bar_ts": p.bar_ts,
+                    "missed": bool(getattr(p, "missed", False)),
+                },
+            )
+            if self.writer and p.bar_ts:
+                self.writer.push_signal_status(
+                    bar_ts=int(p.bar_ts),
+                    side="BUY" if p.side == 1 else "SELL",
+                    status="EXPIRED",
+                )
+
+        for p in decision.new_pending:
+            self._emit(
+                "signal_armed",
+                {"side": "BUY" if p.side == 1 else "SELL", "level": p.level, "bar_ts": p.bar_ts},
+            )
+            if self.writer:
+                self.writer.push_signal(
+                    {
+                        "ts": bar_ts,
+                        "side": "BUY" if p.side == 1 else "SELL",
+                        "level": p.level,
+                        "status": "ARMED",
+                        "bar_ts": p.bar_ts,
+                        "magic_trend": upd["magic"],
+                    }
+                )
+            self._place_broker_pending(p)
+
+        self.state.update(
+            magic_trend=upd["magic"],
+            is_bull=upd["is_bull"],
+            session_active=in_sess,
+            day_key=day,
+        )
+        self._refresh_state_from_strategy()
+        if self._chart_cache is not None:
+            row = {
+                "time": pd.Timestamp(bar["time"]),
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "tick_volume": int(bar.get("tick_volume", 0) or 0),
+            }
+            self._chart_cache = pd.concat([self._chart_cache, pd.DataFrame([row])], ignore_index=True).tail(1000)
+
+    def _on_tick(
+        self,
+        bid: float,
+        ask: float,
+        high_forming: float | None = None,
+        low_forming: float | None = None,
+        now_ts: int | None = None,
+    ) -> None:
+        decision = self.strategy.on_tick(
+            bid=bid,
+            ask=ask,
+            high_forming=high_forming,
+            low_forming=low_forming,
+            now_ts=int(now_ts if now_ts is not None else time.time()),
+        )
+
+        for p in decision.expired_pendings:
+            self._cancel_broker_pending(p)
+            self._emit(
+                "pending_expired",
+                {
+                    "side": "BUY" if p.side == 1 else "SELL",
+                    "level": p.level,
+                    "bar_ts": p.bar_ts,
+                    "missed": bool(getattr(p, "missed", False)),
+                },
+            )
+            if self.writer and p.bar_ts:
+                self.writer.push_signal_status(
+                    bar_ts=int(p.bar_ts),
+                    side="BUY" if p.side == 1 else "SELL",
+                    status="EXPIRED",
+                )
+
+        for fill in decision.fills:
+            self._execute_fill(fill)
+
+        # Live: sync MT5 pending stops (fill detect + miss refill)
+        if not self.settings.sim_mode:
+            self._sync_broker_pendings()
+
+        # Process SL/TP from highest index to avoid shift issues
+        closes = sorted(decision.sl_tp_closes, key=lambda x: x.get("leg_idx", 0), reverse=True)
+        for cl in closes:
+            self._close_leg(cl)
+
+        # Floating PnL
+        float_pnl = 0.0
+        for leg in self.strategy.state.legs:
+            px = bid if leg.side == 1 else ask
+            float_pnl += self.strategy.pnl_points(leg.side, leg.entry, px, leg.lot)
+        self.state.update(floating_pnl=round(float_pnl, 2))
+        self._refresh_state_from_strategy()
+
+    def _pending_sl_tp(self, side: int, level: float) -> tuple[float, float]:
+        # Manual SL uses points from entry/breakout level (not absolute price)
+        sl = self.strategy._sl_for(side, float(level))
+        tp = self.strategy._tp_for(side, float(level))
+        return float(sl), float(tp)
+
+    def _place_broker_pending(self, p) -> None:
+        """Place MT5 BUY_STOP / SELL_STOP at breakout level (not market)."""
+        if self.settings.sim_mode or not getattr(self.strategy, "use_broker_pending", True):
+            return
+        side = int(p.side)
+        level = float(p.level)
+        enabled = self.strategy.buy_enable if side == 1 else self.strategy.sell_enable
+        if not enabled:
+            self.strategy.state.pending[side] = None
+            return
+        # Ensure only one working stop per side
+        try:
+            self.broker.cancel_pending_side(side)
+        except Exception:
+            pass
+        sl, tp = self._pending_sl_tp(side, level)
+        lot = float(self.strategy.lot_for(side))
+        res = self.broker.order_pending_stop(
+            side=side,
+            price=level,
+            lot=lot,
+            sl=sl,
+            tp=tp,
+            comment=f"TM{'B' if side == 1 else 'S'}",
+        )
+        self.state.update(order_rtt_ms=res.rtt_ms)
+        if not res.ok:
+            # Clear memory pending so sync does not refill-spam every 2s
+            if self.strategy.state.pending.get(side) is p or (
+                self.strategy.state.pending.get(side) is not None
+                and abs(float(self.strategy.state.pending[side].level) - level) < 1e-9
+            ):
+                self.strategy.state.pending[side] = None
+            self._emit(
+                "pending_rejected",
+                {"side": "BUY" if side == 1 else "SELL", "level": level, "comment": res.comment},
+            )
+            return
+
+        # Already-through fallback used market deal → book as filled now
+        live_orders = {int(o["ticket"]) for o in self.broker.pending_orders(magic_only=True)}
+        if res.ticket and int(res.ticket) not in live_orders:
+            fill = {
+                "side": side,
+                "fill": float(res.price or level),
+                "sl": sl,
+                "tp": tp,
+                "signal_bar_ts": p.bar_ts,
+                "idem_key": f"{side}:{level}:{p.bar_ts}",
+                "lot": lot,
+            }
+            self.strategy.state.pending[side] = None
+            self._book_fill(fill, ticket=res.ticket, price=res.price)
+            return
+
+        p.broker_ticket = int(res.ticket) if res.ticket else None
+        if side in self.strategy.state.pending and self.strategy.state.pending[side] is not None:
+            self.strategy.state.pending[side].broker_ticket = p.broker_ticket
+        self._emit(
+            "pending_placed",
+            {
+                "side": "BUY" if side == 1 else "SELL",
+                "level": float(res.price or level),
+                "ticket": p.broker_ticket,
+                "bar_ts": p.bar_ts,
+            },
+        )
+
+    def _cancel_broker_pending(self, p) -> None:
+        if self.settings.sim_mode:
+            return
+        ticket = getattr(p, "broker_ticket", None)
+        if ticket:
+            self.broker.cancel_order(int(ticket))
+        else:
+            self.broker.cancel_pending_side(int(p.side))
+
+    def _sync_broker_pendings(self) -> None:
+        """Detect stop fills; if pending vanished without fill and still live → refill."""
+        if self.settings.sim_mode or not self.broker.connected:
+            return
+        orders = self.broker.pending_orders(magic_only=True)
+        if orders is None:
+            return
+        order_by_ticket = {int(o["ticket"]): o for o in orders}
+        positions = self.broker.positions(magic_only=True)
+        if positions is None:
+            return
+        known_pos = {int(l.ticket or 0) for l in self.strategy.state.legs}
+
+        for side in (1, -1):
+            p = self.strategy.state.pending.get(side)
+            if p is None:
+                continue
+            ticket = getattr(p, "broker_ticket", None)
+            if ticket and int(ticket) in order_by_ticket:
+                continue  # still working
+
+            # Ticket gone — filled into a new position?
+            new_pos = [
+                pos
+                for pos in positions
+                if pos["side_i"] == side and int(pos["ticket"]) not in known_pos
+            ]
+            if new_pos:
+                pos = new_pos[0]
+                level = float(p.level)
+                sl, tp = self._pending_sl_tp(side, float(pos["price_open"]))
+                fill = {
+                    "side": side,
+                    "fill": float(pos["price_open"]),
+                    "sl": float(pos["sl"] or sl),
+                    "tp": float(pos["tp"] or tp),
+                    "signal_bar_ts": p.bar_ts,
+                    "idem_key": f"{side}:{level}:{p.bar_ts}",
+                    "lot": float(pos["volume"]),
+                }
+                self.strategy.state.pending[side] = None
+                self._book_fill(fill, ticket=int(pos["ticket"]), price=pos["price_open"])
+                continue
+
+            # Missed / cancelled at broker — refill same breakout while still enabled
+            enabled = self.strategy.buy_enable if side == 1 else self.strategy.sell_enable
+            if not enabled:
+                self.strategy.state.pending[side] = None
+                continue
+            now = time.time()
+            if now - float(self._last_refill_ts.get(side, 0.0)) < 2.0:
+                continue
+            self._last_refill_ts[side] = now
+            self._emit(
+                "pending_refill",
+                {"side": "BUY" if side == 1 else "SELL", "level": p.level, "bar_ts": p.bar_ts},
+            )
+            p.broker_ticket = None
+            self._place_broker_pending(p)
+
+    def _book_fill(self, fill: dict, ticket: Optional[int], price: Optional[float]) -> None:
+        """Register a fill that already happened on the broker (pending triggered)."""
+        side = int(fill["side"])
+        fill = dict(fill)
+        if price:
+            fill["fill"] = float(price)
+            if self.settings.tp_mode == "fixed_points":
+                fill["tp"] = (
+                    fill["fill"] + self.settings.profit_target
+                    if side == 1
+                    else fill["fill"] - self.settings.profit_target
+                )
+        tick_ts = None
+        try:
+            t = self.broker.tick()
+            if t and t.get("time"):
+                tick_ts = int(float(t["time"]) + float(self._broker_offset) * 3600)
+        except Exception:
+            tick_ts = None
+        sig_ts = fill.get("signal_bar_ts")
+        if tick_ts:
+            entry_ts = tick_ts
+        elif sig_ts:
+            entry_ts = int(sig_ts) + 60
+        elif self._last_m1_ts:
+            entry_ts = int(self._last_m1_ts) + 60
+        else:
+            entry_ts = int(time.time())
+        self.strategy.register_fill(fill, ticket=ticket, entry_ts=entry_ts)
+        self._emit(
+            "order_filled",
+            {
+                "ticket": ticket,
+                "side": "BUY" if side == 1 else "SELL",
+                "entry": fill["fill"],
+                "sl": fill["sl"],
+                "tp": fill["tp"],
+            },
+        )
+        if self.writer and sig_ts:
+            self.writer.push_signal_status(
+                bar_ts=int(sig_ts),
+                side="BUY" if side == 1 else "SELL",
+                status="FILLED",
+            )
+
+    def _execute_fill(self, fill: dict) -> None:
+        side = int(fill["side"])
+        if self.settings.sim_mode:
+            ticket = int(time.time() * 1000) % 2_000_000_000
+            price = float(fill["fill"])
+            rtt = 0.0
+            ok = True
+            comment = "sim"
+        else:
+            # Live path uses pending stops; market only if sim-style fill still requested
+            res = self.broker.order_pending_stop(
+                side=side,
+                lot=float(fill.get("lot", self.strategy.lot_for(side))),
+                price=float(fill["fill"]),
+                sl=float(fill["sl"]),
+                tp=float(fill["tp"]),
+                comment=f"TM{'B' if side == 1 else 'S'}",
+            )
+            ok, ticket, price, rtt, comment = res.ok, res.ticket, res.price, res.rtt_ms, res.comment
+            self.state.update(order_rtt_ms=rtt)
+            # If a true pending was placed (not market fallback), track it — do not book yet
+            if ok and ticket:
+                live_orders = {int(o["ticket"]) for o in self.broker.pending_orders(magic_only=True)}
+                if int(ticket) in live_orders:
+                    pend = self.strategy.state.pending.get(side)
+                    if pend is not None:
+                        pend.broker_ticket = int(ticket)
+                    self._emit(
+                        "pending_placed",
+                        {
+                            "side": "BUY" if side == 1 else "SELL",
+                            "level": float(price or fill["fill"]),
+                            "ticket": int(ticket),
+                        },
+                    )
+                    return
+
+        if not ok:
+            self._emit(
+                "order_rejected",
+                {"side": side, "level": fill["fill"], "comment": comment},
+            )
+            return
+
+        # Chart uses broker-corrected bar time — keep entry_ts on same clock
+        fill = dict(fill)
+        sig_ts = fill.get("signal_bar_ts")
+        tick_ts = None
+        try:
+            t = self.broker.tick()
+            if t and t.get("time"):
+                tick_ts = int(float(t["time"]) + float(self._broker_offset) * 3600)
+        except Exception:
+            tick_ts = None
+        if tick_ts:
+            entry_ts = tick_ts
+        elif sig_ts:
+            entry_ts = int(sig_ts) + 60
+        elif self._last_m1_ts:
+            entry_ts = int(self._last_m1_ts) + 60
+        else:
+            entry_ts = int(time.time())
+        if price:
+            fill["fill"] = float(price)
+            # recompute TP relative to actual fill if fixed points
+            if self.settings.tp_mode == "fixed_points":
+                fill["tp"] = (
+                    fill["fill"] + self.settings.profit_target
+                    if side == 1
+                    else fill["fill"] - self.settings.profit_target
+                )
+        self.strategy.register_fill(fill, ticket=ticket, entry_ts=entry_ts)
+        self._emit(
+            "order_filled",
+            {
+                "ticket": ticket,
+                "side": "BUY" if side == 1 else "SELL",
+                "entry": fill["fill"],
+                "sl": fill["sl"],
+                "tp": fill["tp"],
+            },
+        )
+        if self.writer and sig_ts:
+            self.writer.push_signal_status(
+                bar_ts=int(sig_ts),
+                side="BUY" if side == 1 else "SELL",
+                status="FILLED",
+            )
+
+    def _close_leg(self, cl: dict) -> None:
+        ticket = cl.get("ticket")
+        reason = cl.get("reason", "SL")
+        price = float(cl.get("price") or 0)
+        leg = None
+        if ticket:
+            # find before remove
+            for lg in self.strategy.state.legs:
+                if lg.ticket == ticket:
+                    leg = lg
+                    break
+        elif "leg_idx" in cl:
+            idx = cl["leg_idx"]
+            if 0 <= idx < len(self.strategy.state.legs):
+                leg = self.strategy.state.legs[idx]
+
+        if leg is None:
+            return
+
+        # Already closed on MT5 — only clear memory, don't re-send close.
+        # Keep caller reason (STEP/SL/TP/KILL); only unknown external closes → MANUAL.
+        if not self.settings.sim_mode and leg.ticket and reason != "MANUAL":
+            res = self.broker.close_position(leg.ticket)
+            self.state.update(order_rtt_ms=res.rtt_ms)
+            if res.ok and res.price:
+                price = float(res.price)
+            elif not res.ok:
+                comment = (res.comment or "").lower()
+                gone = "not found" in comment or "no position" in comment or "unknown" in comment
+                if not gone:
+                    self._emit("close_failed", {"ticket": leg.ticket, "comment": res.comment})
+                    return
+                if reason not in ("STEP", "SL", "TP", "KILL"):
+                    reason = "MANUAL"
+
+        pnl = self.strategy.pnl_points(leg.side, leg.entry, price, leg.lot)
+        self.strategy.state.today_pnl += pnl
+        if reason == "TP":
+            self.strategy.state.tp_count += 1
+        elif reason == "SL":
+            self.strategy.state.sl_count += 1
+        elif reason == "STEP":
+            self.strategy.state.step_count += 1
+
+        if leg.ticket:
+            self.strategy.remove_by_ticket(leg.ticket)
+        elif "leg_idx" in cl:
+            self.strategy.remove_leg_at(cl["leg_idx"])
+
+        trade = {
+            "ticket": leg.ticket,
+            "symbol": self.state.symbol,
+            "side": "BUY" if leg.side == 1 else "SELL",
+            "entry": leg.entry,
+            "sl": leg.sl,
+            "tp": leg.tp,
+            "exit": price,
+            "pnl": round(pnl, 2),
+            "lot": leg.lot,
+            "reason": reason,
+            "entry_ts": leg.entry_ts,
+            "exit_ts": int(time.time()),
+            "magic": self.settings.magic,
+            "signal_bar_ts": leg.signal_bar_ts,
+            "day_key": self.strategy.state.day_key,
+        }
+        if self.writer:
+            self.writer.push_trade(trade)
+        self._emit("trade_closed", trade)
+
+    def _close_side(self, side: int, reason: str, fallback_price: float) -> None:
+        removed = list(self.strategy.state.legs)
+        # close broker first then book
+        if not self.settings.sim_mode:
+            self.broker.close_side(side)
+        for leg in list(self.strategy.state.legs):
+            if leg.side != side:
+                continue
+            price = fallback_price
+            if not self.settings.sim_mode and self.state.bid and self.state.ask:
+                price = self.state.bid if side == 1 else self.state.ask
+            self._close_leg(
+                {
+                    "ticket": leg.ticket,
+                    "side": side,
+                    "price": price,
+                    "reason": reason,
+                }
+            )
+
+    def _adopt_broker_pendings(self) -> bool:
+        """Rebuild in-memory pending stops from live MT5 working orders."""
+        if self.settings.sim_mode or not self.broker.connected:
+            return False
+        orders = self.broker.pending_orders(magic_only=True)
+        if orders is None:
+            return False
+        from engine.strategy import PendingOrder
+
+        by_side: dict[int, dict] = {}
+        for o in orders:
+            side = int(o["side_i"])
+            # Prefer stop over limit if both exist; first wins otherwise
+            prev = by_side.get(side)
+            if prev is None:
+                by_side[side] = o
+                continue
+            # Keep BUY_STOP / SELL_STOP preferentially
+            typ = int(o.get("type") or 0)
+            if typ in (4, 5):  # common MT5 stop type ints; also matched by name below
+                by_side[side] = o
+
+        bar_ts = int(self._last_m1_ts or time.time())
+        changed = False
+        for side in (1, -1):
+            o = by_side.get(side)
+            local = self.strategy.state.pending.get(side)
+            if o is None:
+                # Do NOT clear local armed pending here — empty broker is often a
+                # brief miss/cancel window; _sync_broker_pendings refills or books fill.
+                # Clearing here raced refill and dropped valid breakout stops.
+                continue
+            ticket = int(o["ticket"])
+            level = float(o["price"])
+            if (
+                local is not None
+                and int(getattr(local, "broker_ticket", 0) or 0) == ticket
+                and abs(float(local.level) - level) < 1e-9
+            ):
+                continue
+            self.strategy.state.pending[side] = PendingOrder(
+                side=side,
+                level=level,
+                bar_ts=int(getattr(local, "bar_ts", None) or bar_ts),
+                broker_ticket=ticket,
+            )
+            # Seed gap so restart+adopt doesn't allow spam arms near this level
+            self.strategy.state.last_arm_px[side] = level
+            changed = True
+            self._emit(
+                "pending_adopted",
+                {
+                    "ticket": ticket,
+                    "side": "BUY" if side == 1 else "SELL",
+                    "level": level,
+                },
+            )
+        return changed
+
+    def _resync_broker_orders(self, *, emit: bool = False) -> None:
+        """Full reload of open positions + pending stops from MT5 (stop→restart)."""
+        if self.settings.sim_mode or not self.broker.connected:
+            return
+        positions = self.broker.positions(magic_only=True)
+        if positions is None:
+            return
+        from engine.strategy import PaperLeg
+
+        self.strategy.state.legs.clear()
+        for p in positions:
+            self.strategy.state.legs.append(
+                PaperLeg(
+                    side=p["side_i"],
+                    entry=p["price_open"],
+                    sl=p["sl"],
+                    tp=p["tp"],
+                    entry_ts=p["time"],
+                    lot=p["volume"],
+                    ticket=p["ticket"],
+                )
+            )
+            self.strategy.state.last_entry[int(p["side_i"])] = float(p["price_open"])
+            self.strategy.state.last_arm_px[int(p["side_i"])] = float(p["price_open"])
+            if emit:
+                self._emit(
+                    "position_adopted",
+                    {
+                        "ticket": int(p["ticket"]),
+                        "side": p["side"],
+                        "entry": p["price_open"],
+                        "lot": p["volume"],
+                    },
+                )
+        self._leg_miss_counts.clear()
+        self._adopt_broker_pendings()
+        self._refresh_state_from_strategy()
+        if emit:
+            self._emit(
+                "sync",
+                {
+                    "legs": len(positions),
+                    "pending": sum(1 for p in self.strategy.state.pending.values() if p is not None),
+                },
+            )
+
+    def _reconcile_broker_legs(self) -> None:
+        """Adopt open MT5 positions; drop local legs only after confirmed broker close."""
+        if self.settings.sim_mode or not self.broker.connected:
+            return
+        live = self.broker.positions(magic_only=True)
+        if live is None:
+            # Query failed — never treat as flat (avoids false MANUAL closes)
+            return
+        live_tickets = {int(p["ticket"]) for p in live}
+        changed = False
+        for leg in list(self.strategy.state.legs):
+            ticket = int(leg.ticket or 0)
+            if ticket and ticket not in live_tickets:
+                # Double-check by exact ticket — symbol-filtered list can miss briefly
+                still_open = False
+                try:
+                    if self.broker.ensure() and self.broker._mt5 is not None:
+                        exact = self.broker._mt5.positions_get(ticket=ticket)
+                        still_open = bool(exact)
+                except Exception:
+                    still_open = False
+                if still_open:
+                    self._leg_miss_counts.pop(ticket, None)
+                    continue
+                misses = self._leg_miss_counts.get(ticket, 0) + 1
+                self._leg_miss_counts[ticket] = misses
+                # Require 5 consecutive misses (~5s) before booking MANUAL close
+                if misses < 5:
+                    continue
+                px = self.state.bid if leg.side == 1 else self.state.ask
+                if px is None:
+                    px = leg.entry
+                self._emit(
+                    "reconcile_manual_close",
+                    {
+                        "ticket": ticket,
+                        "side": "BUY" if leg.side == 1 else "SELL",
+                        "entry": leg.entry,
+                        "exit": float(px),
+                        "misses": misses,
+                    },
+                )
+                self._close_leg(
+                    {
+                        "ticket": ticket,
+                        "side": leg.side,
+                        "price": float(px),
+                        "reason": "MANUAL",
+                    }
+                )
+                self._leg_miss_counts.pop(ticket, None)
+                changed = True
+            elif ticket:
+                self._leg_miss_counts.pop(ticket, None)
+            elif not ticket and not live_tickets:
+                # Paper leg without ticket and broker flat → drop
+                self.strategy.state.legs = [
+                    x for x in self.strategy.state.legs if x is not leg
+                ]
+                changed = True
+        # Adopt any broker legs we are missing (also heals STOPPED / restart desync)
+        known = {int(l.ticket or 0) for l in self.strategy.state.legs}
+        from engine.strategy import PaperLeg
+
+        for p in live:
+            tid = int(p["ticket"])
+            if tid in known:
+                continue
+            self.strategy.state.legs.append(
+                PaperLeg(
+                    side=p["side_i"],
+                    entry=p["price_open"],
+                    sl=p["sl"],
+                    tp=p["tp"],
+                    entry_ts=p["time"],
+                    lot=p["volume"],
+                    ticket=p["ticket"],
+                )
+            )
+            self.strategy.state.last_entry[int(p["side_i"])] = float(p["price_open"])
+            self.strategy.state.last_arm_px[int(p["side_i"])] = float(p["price_open"])
+            self._leg_miss_counts.pop(tid, None)
+            changed = True
+            self._emit(
+                "position_adopted",
+                {
+                    "ticket": tid,
+                    "side": p["side"],
+                    "entry": p["price_open"],
+                    "lot": p["volume"],
+                },
+            )
+        if changed:
+            self._refresh_state_from_strategy()
+
+    def _sync_positions(self) -> None:
+        prev = self.state.engine
+        self.state.set_engine(EngineStatus.SYNCING)
+        if self.settings.sim_mode:
+            self.state.set_engine(EngineStatus.RUNNING if not self._paused else EngineStatus.PAUSED)
+            return
+        self._resync_broker_orders(emit=True)
+        if prev == EngineStatus.STOPPED:
+            self.state.set_engine(EngineStatus.STOPPED)
+        else:
+            self.state.set_engine(EngineStatus.PAUSED if self._paused else EngineStatus.RUNNING)
+
+    def _handle_command(self, cmd) -> None:
+        with self._state_lock:
+            self._handle_command_locked(cmd)
+
+    def _handle_command_locked(self, cmd) -> None:
+        name = cmd.name
+        if name == "pause":
+            self._paused = True
+            self.state.set_engine(EngineStatus.PAUSED)
+            self._refresh_state_from_strategy()
+            self._publish()
+            self._emit("pause", {})
+        elif name == "resume":
+            # resume only unpauses — never restart from full STOPPED (use start)
+            if self.state.engine == EngineStatus.STOPPED:
+                self._emit("resume_ignored", {"reason": "STOPPED — use start"})
+                self._publish()
+                return
+            self._paused = False
+            self._resync_broker_orders(emit=True)
+            self.state.set_engine(EngineStatus.RUNNING)
+            self._refresh_state_from_strategy()
+            self._publish()
+            self._emit("resume", {})
+        elif name == "kill":
+            self.state.set_engine(EngineStatus.FLATTENING)
+            # Cancel working stops first — clearing memory alone left orphan MT5 pendings
+            for side in (1, -1):
+                p = self.strategy.state.pending.get(side)
+                if p is not None:
+                    self._cancel_broker_pending(p)
+                elif not self.settings.sim_mode:
+                    try:
+                        self.broker.cancel_pending_side(side)
+                    except Exception:
+                        pass
+            self.strategy.state.pending = {1: None, -1: None}
+            if not self.settings.sim_mode:
+                self.broker.close_all_magic()
+            # book all remaining
+            for leg in list(self.strategy.state.legs):
+                px = self.state.bid or leg.entry
+                if leg.side == -1 and self.state.ask:
+                    px = self.state.ask
+                self._close_leg(
+                    {"ticket": leg.ticket, "side": leg.side, "price": px, "reason": "KILL"}
+                )
+            self._paused = True
+            self.state.set_engine(EngineStatus.PAUSED)
+            self._refresh_state_from_strategy()
+            self._publish()
+            self._emit("kill", {})
+        elif name == "sync":
+            self._sync_positions()
+        elif name == "reload_settings":
+            payload = cmd.payload.get("settings") or self.control.take_pending_settings()
+            if payload:
+                self._apply_settings(payload)
+        elif name == "stop":
+            # Algo OFF behaviour from settings
+            if self.settings.off_close_positions:
+                self.state.set_engine(EngineStatus.FLATTENING)
+                if not self.settings.sim_mode:
+                    self.broker.close_all_magic()
+                for leg in list(self.strategy.state.legs):
+                    px = self.state.bid or leg.entry
+                    if leg.side == -1 and self.state.ask:
+                        px = self.state.ask
+                    self._close_leg(
+                        {"ticket": leg.ticket, "side": leg.side, "price": px, "reason": "KILL"}
+                    )
+            if self.settings.off_cancel_pending:
+                for side in (1, -1):
+                    p = self.strategy.state.pending.get(side)
+                    if p is not None:
+                        self._cancel_broker_pending(p)
+                    elif not self.settings.sim_mode:
+                        self.broker.cancel_pending_side(side)
+                self.strategy.state.pending = {1: None, -1: None}
+            self._paused = True
+            self.state.set_engine(EngineStatus.STOPPED)
+            self._refresh_state_from_strategy()
+            self._publish()
+            self._emit("stop", {})
+        elif name == "start":
+            self._paused = False
+            # Re-detect open MT5 positions / pending stops after full stop
+            self._resync_broker_orders(emit=True)
+            # Refresh session flag immediately (otherwise UI stays False until next M1 close)
+            try:
+                sh, sm = self.settings.session_start_hm
+                eh, em = self.settings.session_end_hm
+                from datetime import datetime, timezone
+
+                # Use aware UTC — naive local was treated as UTC (+5:30 skew)
+                self.state.update(
+                    session_active=session_active(
+                        datetime.now(timezone.utc), sh, sm, eh, em, 0.0
+                    )
+                )
+            except Exception:
+                pass
+            self.state.set_engine(EngineStatus.RUNNING)
+            self._refresh_state_from_strategy()
+            self._publish()
+            self._emit("start", {})
+
+    def _apply_settings(self, payload: dict) -> None:
+        # Atomic swap between bars — never mid-order critical fields mid-send is OK via new object
+        clean = {k: v for k, v in payload.items() if hasattr(self.settings, k)}
+        # Coerce side toggles (JSON / form may send "true"/"false"/0/1)
+        if "buy_enable" in clean:
+            v = clean["buy_enable"]
+            if isinstance(v, str):
+                clean["buy_enable"] = v.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                clean["buy_enable"] = bool(v)
+        if "sell_enable" in clean:
+            v = clean["sell_enable"]
+            if isinstance(v, str):
+                clean["sell_enable"] = v.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                clean["sell_enable"] = bool(v)
+        for lk in ("lot", "buy_lot", "sell_lot"):
+            if lk in clean and clean[lk] is not None:
+                clean[lk] = float(clean[lk])
+        if "buy_lot" in clean and "lot" not in clean:
+            clean["lot"] = float(clean["buy_lot"])
+        s = self.settings.model_copy(update=clean)
+        self.settings = s
+        self.strategy.apply_settings(
+            reentry_gap=s.reentry_gap,
+            profit_target=s.profit_target,
+            lot=s.lot,
+            buy_lot=getattr(s, "buy_lot", s.lot),
+            sell_lot=getattr(s, "sell_lot", s.lot),
+            point_value=s.point_value,
+            max_buy_legs=s.max_buy_legs,
+            max_sell_legs=s.max_sell_legs,
+            buy_enable=bool(s.buy_enable),
+            sell_enable=bool(s.sell_enable),
+            buy_sl_mode=s.buy_sl_mode,
+            sell_sl_mode=s.sell_sl_mode,
+            buy_sl_manual=s.buy_sl_manual,
+            sell_sl_manual=s.sell_sl_manual,
+            tp_mode=s.tp_mode,
+            tp_manual_price=s.tp_manual_price,
+            pending_expire_bars=getattr(s, "pending_expire_bars", 1),
+            use_broker_pending=not bool(s.sim_mode),
+        )
+        # Drop pending for disabled sides immediately
+        for side, enabled in ((1, s.buy_enable), (-1, s.sell_enable)):
+            if enabled:
+                continue
+            p = self.strategy.state.pending.get(side)
+            if p is not None:
+                self._cancel_broker_pending(p)
+                self.strategy.state.pending[side] = None
+        self.risk.update_limits(max_buy_legs=s.max_buy_legs, max_sell_legs=s.max_sell_legs)
+        self.broker.magic = s.magic
+        # Re-bind broker symbol if Strategy symbol changed
+        if not self.settings.sim_mode and getattr(s, "symbol", None):
+            try:
+                if self.broker.ensure():
+                    resolved = self.broker.resolve_symbol(str(s.symbol))
+                    self.state.update(symbol=resolved)
+            except Exception as exc:
+                self._emit("symbol_resolve_failed", {"symbol": s.symbol, "error": str(exc)})
+        self.state.update(settings=s.to_public_dict(), magic=s.magic)
+        self._emit("settings_reloaded", {"symbol": s.symbol})
+
+    def _restore_gap_from_trades(self) -> None:
+        """If flat after restart, seed gap refs from latest BUY/SELL fills in DB."""
+        try:
+            from store.queries import Queries
+
+            q = Queries(self.settings.db_path)
+            trades = q.list_trades(limit=50)
+        except Exception:
+            return
+        for side, label in ((1, "BUY"), (-1, "SELL")):
+            if self.strategy.state.last_entry.get(side) is not None:
+                continue
+            for t in trades:
+                if str(t.get("side") or "").upper() != label:
+                    continue
+                entry = t.get("entry")
+                if entry is None:
+                    continue
+                self.strategy.state.last_entry[side] = float(entry)
+                self.strategy.state.last_arm_px[side] = float(entry)
+                break
+
+    def _restore_today_stats_from_db(self) -> None:
+        """After restart, UI today PnL / signal count must match DB (not stay 0)."""
+        day = self.strategy.state.day_key or self.state.day_key
+        if not day:
+            return
+        try:
+            from store.queries import Queries
+
+            q = Queries(self.settings.db_path)
+            stats = q.today_pnl(str(day))
+            self.strategy.state.today_pnl = float(stats.get("net_pnl") or 0.0)
+            self.strategy.state.tp_count = int(stats.get("tp") or 0)
+            self.strategy.state.sl_count = int(stats.get("sl") or 0)
+            self.strategy.state.step_count = int(stats.get("step") or 0)
+            # Count today's arms (any status) for the dashboard card
+            sigs = q.list_signals(limit=500)
+            n = 0
+            for srow in sigs:
+                ts = srow.get("bar_ts") or srow.get("ts")
+                if ts is None:
+                    continue
+                try:
+                    from engine.session import ist_day_key as _idk
+                    import pandas as pd
+
+                    if _idk(pd.Timestamp(int(ts), unit="s", tz="UTC"), 0.0) == str(day):
+                        n += 1
+                except Exception:
+                    continue
+            self.strategy.state.signals_today = n
+            self.state.update(
+                today_pnl=round(self.strategy.state.today_pnl, 2),
+                tp_count=self.strategy.state.tp_count,
+                sl_count=self.strategy.state.sl_count,
+                step_count=self.strategy.state.step_count,
+                signals_today=n,
+                day_key=str(day),
+            )
+        except Exception:
+            return
+
+    def _refresh_state_from_strategy(self) -> None:
+        st = self.strategy.state
+        pending = []
+        for side, p in st.pending.items():
+            if p is None:
+                continue
+            pending.append(
+                PendingLevel(
+                    side="BUY" if side == 1 else "SELL",
+                    level=p.level,
+                    bar_ts=p.bar_ts,
+                )
+            )
+        # Seed gap from DB once if still empty (engine may be STOPPED)
+        if all(st.last_entry.get(s) is None for s in (1, -1)):
+            self._restore_gap_from_trades()
+
+        # Gap lines: new same-side trade only outside this threshold
+        gap = float(self.strategy.reentry_gap)
+        gap_levels = []
+        for side, label in ((1, "BUY"), (-1, "SELL")):
+            ref = st.last_arm_px.get(side)
+            if ref is None:
+                ref = st.last_entry.get(side)
+            if ref is None:
+                continue
+            # BUY needs level <= ref - gap; SELL needs level >= ref + gap
+            thr = float(ref) - gap if side == 1 else float(ref) + gap
+            gap_levels.append({"side": label, "level": thr, "ref": float(ref), "kind": "gap"})
+
+        # Breakout lines: armed pending, else live watch (prev high / last low)
+        breakout_levels = []
+        for side, p in st.pending.items():
+            if p is None:
+                continue
+            breakout_levels.append(
+                {
+                    "side": "BUY" if side == 1 else "SELL",
+                    "level": float(p.level),
+                    "kind": "armed",
+                }
+            )
+        if not any(b["side"] == "BUY" for b in breakout_levels):
+            ph = getattr(st, "prev_high", None)
+            if (
+                ph is not None
+                and ph == ph
+                and ph != float("-inf")
+                and (st.leg_dir == 1 or st.is_bull)
+            ):
+                breakout_levels.append(
+                    {"side": "BUY", "level": float(ph), "kind": "watch"}
+                )
+        if not any(b["side"] == "SELL" for b in breakout_levels):
+            pl = getattr(st, "prev_low", None)
+            if (
+                pl is not None
+                and pl == pl
+                and pl != float("inf")
+                and (st.leg_dir == -1 or st.is_bull is False)
+            ):
+                breakout_levels.append(
+                    {"side": "SELL", "level": float(pl), "kind": "watch"}
+                )
+        legs = []
+        bid, ask = self.state.bid, self.state.ask
+        float_pnl = 0.0
+        for leg in st.legs:
+            cur = None
+            fp = 0.0
+            if bid is not None and ask is not None:
+                cur = bid if leg.side == 1 else ask
+                fp = self.strategy.pnl_points(leg.side, leg.entry, cur, leg.lot)
+                float_pnl += fp
+            legs.append(
+                OpenLeg(
+                    ticket=int(leg.ticket or 0),
+                    side="BUY" if leg.side == 1 else "SELL",
+                    lot=leg.lot,
+                    entry=leg.entry,
+                    sl=leg.sl,
+                    tp=leg.tp,
+                    current=cur,
+                    floating_pnl=round(fp, 2),
+                    entry_ts=leg.entry_ts,
+                    signal_bar_ts=leg.signal_bar_ts,
+                )
+            )
+        self.state.update(
+            pending=pending,
+            gap_levels=gap_levels,
+            breakout_levels=breakout_levels,
+            open_legs=legs,
+            floating_pnl=round(float_pnl, 2),
+            today_pnl=round(st.today_pnl, 2),
+            tp_count=st.tp_count,
+            sl_count=st.sl_count,
+            step_count=st.step_count,
+            signals_today=st.signals_today,
+            leg_dir=st.leg_dir,
+            day_high=st.day_high if st.day_high != float("-inf") else None,
+            day_low=st.day_low if st.day_low != float("inf") else None,
+            magic_trend=st.magic if st.magic == st.magic else None,
+            is_bull=st.is_bull,
+            day_key=st.day_key,
+        )
+
+    def _publish(self) -> None:
+        self.publisher.publish(self.state.snapshot_dict())
+
+    def _emit(self, kind: str, payload: dict) -> None:
+        if self.writer:
+            self.writer.push_event(kind, payload)
+
+    def ensure_market_data(self) -> bool:
+        """Read-only MT5 connect for chart / day H-L (no trading loop required)."""
+        if self.settings.sim_mode:
+            return False
+        if not self.broker.ensure():
+            self.state.update(mt5_connected=False, broker_connected=False)
+            return False
+        try:
+            if not self.broker.resolved_symbol:
+                resolved = self.broker.resolve_symbol(self.settings.symbol)
+                self.state.update(symbol=resolved)
+            if not self._broker_offset:
+                try:
+                    from shared.timezone_utils import detect_mt5_server_utc_offset_hours
+
+                    self._broker_offset = detect_mt5_server_utc_offset_hours(
+                        self.broker.resolved_symbol
+                    )
+                except Exception:
+                    self._broker_offset = 0.0
+            tick = self.broker.tick()
+            acct = self.broker.account_info()
+            self.state.update(
+                mt5_connected=True,
+                broker_connected=True,
+                bid=tick["bid"] if tick else self.state.bid,
+                ask=tick["ask"] if tick else self.state.ask,
+                last_tick_ts=time.time() if tick else self.state.last_tick_ts,
+                account_login=acct.get("login") if acct else self.state.account_login,
+            )
+            return True
+        except Exception as exc:
+            self.state.update(error=str(exc), mt5_connected=False)
+            return False
+
+    def refresh_day_extremes(self, bars: int = 800) -> dict:
+        """Detect today's IST day high/low from M1 and push into LiveState."""
+        out = {"day_key": None, "day_high": None, "day_low": None}
+        if not self.ensure_market_data():
+            # still return whatever strategy state has
+            st = self.strategy.state
+            if st.day_key and st.day_high != float("-inf") and st.day_low != float("inf"):
+                out = {
+                    "day_key": st.day_key,
+                    "day_high": float(st.day_high),
+                    "day_low": float(st.day_low),
+                }
+            return out
+        try:
+            df = self.broker.copy_rates_m1(bars=bars)
+            if self._broker_offset:
+                df = df.copy()
+                df["time"] = pd.to_datetime(df["time"], utc=True) + pd.Timedelta(
+                    hours=self._broker_offset
+                )
+            if len(df) >= 2:
+                closed = df.iloc[:-1]
+            else:
+                closed = df
+            if closed.empty:
+                return out
+            times = pd.to_datetime(closed["time"], utc=True)
+            days = times.dt.tz_convert("Asia/Kolkata").dt.strftime("%Y-%m-%d")
+            day = str(days.iloc[-1])
+            today = closed[days == day]
+            if today.empty:
+                return out
+            day_high = float(today["high"].max())
+            day_low = float(today["low"].min())
+            # keep strategy state in sync for SL preview even if engine stopped
+            if self.strategy.state.day_key != day:
+                self.strategy.state.reset_day(day)
+            self.strategy.state.day_high = day_high
+            self.strategy.state.day_low = day_low
+            self.state.update(day_key=day, day_high=day_high, day_low=day_low)
+            self._chart_cache = closed.tail(1000).copy()
+            self._publish()
+            return {"day_key": day, "day_high": day_high, "day_low": day_low}
+        except Exception as exc:
+            self.state.update(error=str(exc))
+            return out
+
+    def chart_tail(self, bars: int = 300) -> list[dict]:
+        """Monitor chart: closed M1 + current forming bar (real MT5 OHLC only)."""
+        if not self.settings.sim_mode:
+            self.ensure_market_data()
+        df = None
+        if not self.settings.sim_mode and self.broker.connected:
+            try:
+                raw = self.broker.copy_rates_m1(bars=bars + 5)
+                if self._broker_offset:
+                    raw = raw.copy()
+                    raw["time"] = pd.to_datetime(raw["time"], utc=True) + pd.Timedelta(
+                        hours=self._broker_offset
+                    )
+                # Keep forming bar — normal live candle behaviour
+                df = raw.tail(bars).copy()
+                self._chart_cache = raw.iloc[:-1].tail(1000).copy() if len(raw) >= 2 else raw.copy()
+            except Exception:
+                df = None
+        if df is None or df.empty:
+            if self._chart_cache is None or self._chart_cache.empty:
+                return []
+            df = self._chart_cache.tail(bars)
+        try:
+            from engine.arm_signals import parse_session_hhmm, strategy_arm_flags
+            from engine.magic import compute_full
+
+            tm = compute_full(
+                df,
+                cci_period=self.settings.cci_period,
+                atr_multiplier=self.settings.atr_multiplier,
+                atr_period=self.settings.atr_period,
+            )
+            # Wipe Magic price-cross flags — never send those to the chart
+            tm = tm.copy()
+            tm["buy_signal"] = False
+            tm["sell_signal"] = False
+
+            sess = parse_session_hhmm(
+                getattr(self.settings, "session_start", "06:00"),
+                getattr(self.settings, "session_end", "00:30"),
+            )
+            buy_arm, sell_arm = strategy_arm_flags(
+                tm,
+                **sess,
+                buy_enable=bool(getattr(self.settings, "buy_enable", True)),
+                sell_enable=bool(getattr(self.settings, "sell_enable", True)),
+                reentry_gap=float(getattr(self.settings, "reentry_gap", 3.0)),
+                pending_expire_bars=int(getattr(self.settings, "pending_expire_bars", 1)),
+            )
+            out = []
+            for i, (_, r) in enumerate(tm.iterrows()):
+                out.append(
+                    {
+                        "time": int(pd.Timestamp(r["time"]).timestamp()),
+                        "open": float(r["open"]),
+                        "high": float(r["high"]),
+                        "low": float(r["low"]),
+                        "close": float(r["close"]),
+                        "magic_trend": float(r["magic_trend"]) if pd.notna(r["magic_trend"]) else None,
+                        "is_bull": (True if bool(r["is_bull"]) else False)
+                        if pd.notna(r.get("is_bull")) and pd.notna(r["magic_trend"])
+                        else None,
+                        "buy_signal": bool(buy_arm[i]),
+                        "sell_signal": bool(sell_arm[i]),
+                    }
+                )
+            return out
+        except Exception as exc:
+            # Never fall back to Magic cross signals — OHLC only
+            self.state.update(error=f"chart_tail: {exc}")
+            return [
+                {
+                    "time": int(pd.Timestamp(r["time"]).timestamp()),
+                    "open": float(r["open"]),
+                    "high": float(r["high"]),
+                    "low": float(r["low"]),
+                    "close": float(r["close"]),
+                    "buy_signal": False,
+                    "sell_signal": False,
+                }
+                for _, r in df.iterrows()
+            ]
+
+
+# Process-wide singleton for API process co-location
+_ENGINE: Optional[LiveEngine] = None
+
+
+def get_engine() -> LiveEngine:
+    global _ENGINE
+    if _ENGINE is None:
+        _ENGINE = LiveEngine()
+    return _ENGINE
+
+
+def set_engine(engine: LiveEngine) -> LiveEngine:
+    global _ENGINE
+    _ENGINE = engine
+    return _ENGINE
