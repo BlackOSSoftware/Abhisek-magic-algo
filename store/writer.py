@@ -86,6 +86,18 @@ class EventWriter:
             }
         )
 
+    def drain_queue(self) -> int:
+        """Drop buffered writes so a DB clear is not immediately refilled."""
+        n = 0
+        while True:
+            try:
+                item = self._q.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                n += 1
+        return n
+
     def _run(self) -> None:
         q = Queries(self.db_path)
         buf: list[dict] = []

@@ -320,3 +320,50 @@ def symbols(q: str = "", limit: int = 40) -> dict:
         raise
     except Exception as exc:
         raise HTTPException(503, str(exc))
+
+
+@router.post("/db/clear")
+def clear_db(confirm: bool = False) -> dict:
+    """Clear trades / events / signals / daily_stats. Keeps settings. Does not close MT5 positions."""
+    if not confirm:
+        raise HTTPException(400, "Pass confirm=true to clear the database")
+    eng = get_engine()
+    drained = 0
+    try:
+        if eng.writer:
+            drained = int(eng.writer.drain_queue())
+    except Exception:
+        drained = 0
+    q = get_queries()
+    try:
+        deleted = q.clear_runtime_tables()
+    except Exception as exc:
+        raise HTTPException(500, f"DB clear failed: {exc}") from exc
+
+    # Reset in-memory today counters so UI does not keep stale PnL/signal counts
+    try:
+        st = eng.strategy.state
+        st.today_pnl = 0.0
+        st.tp_count = 0
+        st.sl_count = 0
+        st.step_count = 0
+        st.signals_today = 0
+        eng.state.update(
+            today_pnl=0.0,
+            tp_count=0,
+            sl_count=0,
+            step_count=0,
+            signals_today=0,
+        )
+        eng._refresh_state_from_strategy()
+        eng._publish()
+    except Exception:
+        pass
+
+    try:
+        if eng.writer:
+            eng.writer.push_event("db_cleared", {"deleted": deleted, "drained": drained})
+    except Exception:
+        pass
+
+    return {"ok": True, "deleted": deleted, "drained_queue": drained}

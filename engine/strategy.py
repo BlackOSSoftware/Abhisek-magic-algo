@@ -221,10 +221,11 @@ class LiveStrategy:
                 d.step_close_sides.append(adverse_side)
                 d.step_exit_price = float(open_)
 
-        # Opposite candle after arm = setup invalidated → cancel pending (missed).
-        # BUY arm (green) then a later RED close → drop BUY stop.
-        # SELL arm (red) then a later GREEN close → drop SELL stop.
+        # Invalidate standing pending (miss) — cancel MT5 stop via expired_pendings.
+        # 1) Opposite candle: BUY+red / SELL+green (and level not touched this bar)
+        # 2) Magic disagree: BUY needs bull + close>magic; SELL needs bear + close<magic
         # If this bar already touched the level, leave it for fill/sync (do not expire).
+        bull_now = bool(is_bull) if is_bull is not None else st.is_bull
         for side in (1, -1):
             p = st.pending.get(side)
             if p is None:
@@ -235,7 +236,14 @@ class LiveStrategy:
             if touched:
                 continue
             opposite = (side == 1 and close < open_) or (side == -1 and close > open_)
-            if not opposite:
+            magic_bad = False
+            if magic == magic:
+                tv = float(magic)
+                if side == 1:
+                    magic_bad = (not bull_now) or (close < tv)
+                else:
+                    magic_bad = bull_now or (close > tv)
+            if not opposite and not magic_bad:
                 continue
             p.missed = True
             # Allow re-arm in same zone after a true miss

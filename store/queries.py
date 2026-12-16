@@ -335,3 +335,28 @@ class Queries:
                 (int(limit),),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def clear_runtime_tables(self) -> dict[str, int]:
+        """Wipe trades/events/signals/stats. Keeps settings (and settings_history cleared)."""
+        tables = ("trades", "events", "signals", "daily_stats", "settings_history")
+        counts: dict[str, int] = {}
+        conn = self._conn
+        conn.execute("BEGIN")
+        try:
+            for name in tables:
+                try:
+                    before = conn.execute(f"SELECT COUNT(*) AS n FROM {name}").fetchone()
+                    n = int(before["n"] if before is not None else 0)
+                except Exception:
+                    n = 0
+                conn.execute(f"DELETE FROM {name}")
+                counts[name] = n
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        try:
+            conn.execute("VACUUM")
+        except Exception:
+            pass
+        return counts

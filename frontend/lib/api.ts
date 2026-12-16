@@ -43,6 +43,11 @@ export const api = {
       count: number;
       query: string;
     }>(`/live/symbols?q=${encodeURIComponent(q)}&limit=${limit}`),
+  clearDb: () =>
+    req<{ ok: boolean; deleted: Record<string, number>; drained_queue: number }>(
+      "/live/db/clear?confirm=true",
+      { method: "POST" }
+    ),
   wsUrl: () => {
     const u = new URL(API_BASE);
     u.protocol = u.protocol === "https:" ? "wss:" : "ws:";

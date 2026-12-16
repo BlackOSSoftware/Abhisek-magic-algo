@@ -1,0 +1,199 @@
+"""Regression: already-through breakout must NOT market-chase (VPS 10:42 false BUY)."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from engine.broker_mt5 import BrokerMT5, OrderResult, SymbolCache
+from engine.strategy import LiveStrategy
+
+
+def _broker_with_tick(*, bid: float, ask: float) -> tuple[BrokerMT5, MagicMock]:
+    b = BrokerMT5(magic=26041501)
+    b.connected = True
+    b.resolved_symbol = "XAUUSD"
+    b.symbol_cache = SymbolCache(
+        name="XAUUSD",
+        digits=2,
+        point=0.01,
+        volume_min=0.01,
+        volume_max=100.0,
+        volume_step=0.01,
+        stops_level=0,
+        filling_mode=1,
+        trade_tick_value=1.0,
+        trade_contract_size=100.0,
+    )
+    mt5 = MagicMock()
+    mt5.ORDER_TYPE_BUY_STOP = 4
+    mt5.ORDER_TYPE_SELL_STOP = 5
+    mt5.TRADE_ACTION_PENDING = 5
+    mt5.ORDER_TIME_GTC = 0
+    mt5.TRADE_RETCODE_DONE = 10009
+    mt5.symbol_info_tick.return_value = SimpleNamespace(bid=bid, ask=ask)
+    mt5.order_send.return_value = SimpleNamespace(
+        retcode=10009, order=111, price=0.0, comment="ok"
+    )
+    b._mt5 = mt5
+    b.ensure = lambda: True  # type: ignore
+    b._norm_volume = lambda lot: float(lot)  # type: ignore
+    b._filling = lambda: 1  # type: ignore
+    b.order_market = MagicMock(
+        return_value=OrderResult(ok=True, ticket=999, price=ask, comment="MARKET")
+    )
+    return b, mt5
+
+
+def test_buy_barely_through_nudges_pending_never_market():
+    """10:42-style: ask just above breakout → nudge BUY_STOP above ask, NO market."""
+    b, mt5 = _broker_with_tick(bid=3693.40, ask=3693.55)
+    res = b.order_pending_stop(
+        side=1, price=3693.53, lot=0.01, sl=3670.0, tp=3708.0, comment="TMB"
+    )
+    assert res.ok is True
+    assert float(res.price) >= 3693.55 + 0.01 - 1e-9  # ask + min_dist
+    mt5.order_send.assert_called_once()
+    req = mt5.order_send.call_args[0][0]
+    assert req["type"] == mt5.ORDER_TYPE_BUY_STOP
+    b.order_market.assert_not_called()
+
+
+def test_buy_far_through_rejects_no_market():
+    """Price already well above breakout → skip (false chase), never market."""
+    b, mt5 = _broker_with_tick(bid=3694.20, ask=3694.40)
+    res = b.order_pending_stop(
+        side=1, price=3693.53, lot=0.01, sl=3670.0, tp=3708.0, comment="TMB"
+    )
+    assert res.ok is False
+    assert "already_through" in res.comment
+    mt5.order_send.assert_not_called()
+    b.order_market.assert_not_called()
+
+
+def test_buy_valid_stop_above_ask_places_pending():
+    b, mt5 = _broker_with_tick(bid=3690.00, ask=3690.20)
+    res = b.order_pending_stop(
+        side=1, price=3693.53, lot=0.01, sl=3670.0, tp=3708.0, comment="TMB"
+    )
+    assert res.ok is True
+    assert res.ticket == 111
+    assert abs(float(res.price) - 3693.53) < 1e-9
+    mt5.order_send.assert_called_once()
+    req = mt5.order_send.call_args[0][0]
+    assert req["type"] == mt5.ORDER_TYPE_BUY_STOP
+    assert req["action"] == mt5.TRADE_ACTION_PENDING
+    b.order_market.assert_not_called()
+
+
+def test_sell_far_through_rejects_no_market():
+    b, mt5 = _broker_with_tick(bid=3687.00, ask=3687.20)
+    res = b.order_pending_stop(
+        side=-1, price=3688.11, lot=0.01, sl=3720.0, tp=3673.0, comment="TMS"
+    )
+    assert res.ok is False
+    assert "already_through" in res.comment
+    mt5.order_send.assert_not_called()
+    b.order_market.assert_not_called()
+
+
+def test_tiny_nudge_within_stops_level_still_places_pending():
+    """Ask just under level → place original level as pending."""
+    b, mt5 = _broker_with_tick(bid=3693.40, ask=3693.50)
+    res = b.order_pending_stop(
+        side=1, price=3693.53, lot=0.01, sl=3670.0, tp=3708.0, comment="TMB"
+    )
+    assert res.ok is True
+    assert abs(float(res.price) - 3693.53) < 1e-9
+    mt5.order_send.assert_called_once()
+    b.order_market.assert_not_called()
+
+
+def test_opposite_red_after_buy_arm_expires_pending():
+    """After BUY arm, next red bar without touch → pending cleared (miss)."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
+    s.state.leg_dir = 1
+    s.state.is_bull = True
+    s.state.prev_high = 3691.0
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3720.0
+    s.state.day_low = 3670.0
+    # Arm bar (green break)
+    d1 = s.on_closed_bar(
+        bar_ts=1000,
+        open_=3692.10,
+        high=3693.53,
+        low=3691.86,
+        close=3693.53,
+        magic=3690.13,
+        step_up=True,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 for p in d1.new_pending)
+    assert s.state.pending.get(1) is not None
+
+    # Next bar red, high below level → miss/expire
+    d2 = s.on_closed_bar(
+        bar_ts=1060,
+        open_=3693.52,
+        high=3693.50,  # did not touch 3693.53
+        low=3692.66,
+        close=3693.00,
+        magic=3691.18,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert s.state.pending.get(1) is None
+    assert any(p.side == 1 and p.missed for p in d2.expired_pendings)
+
+
+def test_replay_1042_arm_then_no_market_chase():
+    """Full story: arm @3693.53 valid; ask already on level → pending nudge, never market fill."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
+    s.state.leg_dir = 1
+    s.state.is_bull = True
+    s.state.prev_high = 3691.94
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3723.0
+    s.state.day_low = 3670.0
+    d = s.on_closed_bar(
+        bar_ts=1797397920,
+        open_=3692.10,
+        high=3693.53,
+        low=3691.86,
+        close=3693.53,
+        magic=3690.13,
+        step_up=True,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert len(d.new_pending) == 1
+    p = d.new_pending[0]
+    assert p.side == 1 and abs(p.level - 3693.53) < 1e-9
+
+    # Old bug path: ask>=level → order_market @3693.59. Now: BUY_STOP only.
+    b, mt5 = _broker_with_tick(bid=3693.40, ask=3693.55)
+    res = b.order_pending_stop(
+        side=p.side, price=p.level, lot=0.01, sl=3670.48, tp=3708.53, comment="TMB"
+    )
+    assert res.ok is True
+    assert req_type_is_buy_stop(mt5)
+    b.order_market.assert_not_called()
+
+
+def req_type_is_buy_stop(mt5: MagicMock) -> bool:
+    req = mt5.order_send.call_args[0][0]
+    return req["type"] == mt5.ORDER_TYPE_BUY_STOP

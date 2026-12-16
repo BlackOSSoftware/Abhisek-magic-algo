@@ -7,6 +7,7 @@ import {
   Ban,
   CheckCircle2,
   CircleOff,
+  Database,
   Layers,
   ListOrdered,
   Moon,
@@ -17,6 +18,7 @@ import {
   Settings,
   ShieldAlert,
   Sun,
+  Trash2,
   UserRound,
   Wifi,
   XCircle,
@@ -32,6 +34,7 @@ export default function SystemPage() {
   const [offClosePositions, setOffClosePositions] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [logsOpen, setLogsOpen] = useState(false);
+  const [clearingDb, setClearingDb] = useState(false);
 
   useEffect(() => {
     const t = (localStorage.getItem("tm-theme") as "light" | "dark") || "light";
@@ -57,6 +60,27 @@ export default function SystemPage() {
       setToast("Configuration Saved");
     } catch (e) {
       setToast(e instanceof Error ? e.message : "Save failed");
+    }
+  }
+
+  async function clearDb() {
+    const ok = window.confirm(
+      "Clear database history?\n\nDeletes: trades, signals, events, daily stats.\nKeeps: settings.\nDoes NOT close open MT5 positions."
+    );
+    if (!ok) return;
+    setClearingDb(true);
+    try {
+      const res = await api.clearDb();
+      const n =
+        (res.deleted?.trades || 0) +
+        (res.deleted?.signals || 0) +
+        (res.deleted?.events || 0) +
+        (res.deleted?.daily_stats || 0);
+      setToast(`DB cleared (${n} rows)`);
+    } catch (e) {
+      setToast(e instanceof Error ? e.message : "DB clear failed");
+    } finally {
+      setClearingDb(false);
     }
   }
 
@@ -201,6 +225,25 @@ export default function SystemPage() {
               subtitle="Low-light panels"
               onClick={() => applyTheme("dark")}
             />
+          </div>
+        </section>
+
+        <section className="bg-panel border border-border rounded-lg p-4 lg:col-span-2">
+          <SectionTitle icon={Database} title="Database" />
+          <div className="mt-3 flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
+            <div className="text-sm text-muted max-w-xl">
+              Clear local SQLite history (trades, signals, events, daily stats). Settings stay.
+              Open MT5 positions are not closed.
+            </div>
+            <button
+              type="button"
+              disabled={clearingDb}
+              onClick={clearDb}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md border border-down/50 bg-down/10 text-down text-sm font-medium hover:bg-down/15 disabled:opacity-50 shrink-0"
+            >
+              <Trash2 size={16} />
+              {clearingDb ? "Clearing…" : "Clear DB"}
+            </button>
           </div>
         </section>
       </div>

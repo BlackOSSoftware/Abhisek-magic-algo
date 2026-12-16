@@ -486,7 +486,11 @@ class BrokerMT5:
         tp: float,
         comment: str = "TM",
     ) -> OrderResult:
-        """Place BUY_STOP / SELL_STOP. If price already through, falls back to market deal."""
+        """Place BUY_STOP / SELL_STOP only. Never market-chase if level already through.
+
+        Close-at-high arms (e.g. 10:42 BUY @3693.53) used to fall back to market and
+        fill at a different ask — those are false chase entries. Skip instead.
+        """
         if not self.ensure() or not self.resolved_symbol:
             return OrderResult(ok=False, comment="not connected")
         mt5 = self._mt5
@@ -499,20 +503,34 @@ class BrokerMT5:
         stops = int(self.symbol_cache.stops_level if self.symbol_cache else 0)
         min_dist = max(stops, 1) * point
         ask, bid = float(tick.ask), float(tick.bid)
-        level = round(float(price), digits)
+        raw_level = round(float(price), digits)
+        level = raw_level
         volume = self._norm_volume(lot)
 
-        # Already through stop → market (cannot place stop behind market)
-        if side == 1 and ask >= level:
-            return self.order_market(side=side, lot=lot, sl=sl, tp=tp, comment=comment[:28] + "-M")
-        if side == -1 and bid <= level:
-            return self.order_market(side=side, lot=lot, sl=sl, tp=tp, comment=comment[:28] + "-M")
+        # Max we may nudge stop above/below market to satisfy broker stops_level.
+        # Beyond this = breakout already done → reject (no market deal).
+        max_nudge = max(min_dist * 3.0, 0.50)
 
-        # Enforce broker stop distance
-        if side == 1 and level < ask + min_dist:
-            level = round(ask + min_dist, digits)
-        if side == -1 and level > bid - min_dist:
-            level = round(bid - min_dist, digits)
+        if side == 1:
+            need = ask + min_dist
+            if level < need:
+                if need - raw_level > max_nudge + 1e-9:
+                    return OrderResult(
+                        ok=False,
+                        comment=f"already_through ask={ask:.2f} lvl={raw_level:.2f}",
+                        price=raw_level,
+                    )
+                level = round(need, digits)
+        else:
+            need = bid - min_dist
+            if level > need:
+                if raw_level - need > max_nudge + 1e-9:
+                    return OrderResult(
+                        ok=False,
+                        comment=f"already_through bid={bid:.2f} lvl={raw_level:.2f}",
+                        price=raw_level,
+                    )
+                level = round(need, digits)
 
         order_type = mt5.ORDER_TYPE_BUY_STOP if side == 1 else mt5.ORDER_TYPE_SELL_STOP
         request = {

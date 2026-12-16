@@ -122,6 +122,16 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   const gapSellRef = useRef<ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null>(null);
   const autoScrollRef = useRef(true);
   const rangeRef = useRef<LogicalRange | null>(null);
+  /** After user scales right price axis — keep this window when live price updates */
+  const priceLockRef = useRef<{ min: number; max: number } | null>(null);
+  /** Forming M1 bar — patched from live bid/ask so chart is not 5s laggy */
+  const lastBarRef = useRef<{
+    time: number;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+  } | null>(null);
   const [tf, setTf] = useState<(typeof TFS)[number]>("M1");
   const [autoScroll, setAutoScroll] = useState(true);
   const [barCount, setBarCount] = useState(0);
@@ -145,6 +155,64 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       l: Number(bar.low),
       c: Number(bar.close),
     });
+  }
+
+  function applyPriceLock() {
+    const lock = priceLockRef.current;
+    const provider = lock
+      ? () => ({ priceRange: { minValue: lock.min, maxValue: lock.max } })
+      : undefined;
+    try {
+      candleRef.current?.applyOptions({ autoscaleInfoProvider: provider });
+      magicRef.current?.applyOptions({ autoscaleInfoProvider: provider });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function capturePriceLock() {
+    // After native LWC scale gesture finishes — remember visible price window
+    requestAnimationFrame(() => {
+      const chart = chartRef.current;
+      const series = candleRef.current;
+      if (!chart || !series) return;
+      try {
+        const h = Math.max(1, chart.paneSize().height);
+        const top = series.coordinateToPrice(0);
+        const bottom = series.coordinateToPrice(h - 1);
+        if (top == null || bottom == null) return;
+        const min = Math.min(Number(top), Number(bottom));
+        const max = Math.max(Number(top), Number(bottom));
+        if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return;
+        priceLockRef.current = { min, max };
+        applyPriceLock();
+      } catch {
+        /* ignore */
+      }
+    });
+  }
+
+  function clearPriceLock() {
+    priceLockRef.current = null;
+    applyPriceLock();
+    try {
+      candleRef.current?.priceScale().applyOptions({ autoScale: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function fitPriceScale() {
+    // Live refresh: if user locked scale, keep it; else normal auto-fit
+    if (priceLockRef.current) {
+      applyPriceLock();
+      return;
+    }
+    try {
+      candleRef.current?.priceScale().applyOptions({ autoScale: true });
+    } catch {
+      /* ignore */
+    }
   }
 
   useEffect(() => {
@@ -240,15 +308,20 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       autoScrollRef.current = false;
       setAutoScroll(false);
     };
+    const onScaleEnd = () => capturePriceLock();
     el.addEventListener("wheel", stopFollow, { passive: true });
+    el.addEventListener("wheel", onScaleEnd, { passive: true });
     el.addEventListener("pointerdown", stopFollow);
+    el.addEventListener("pointerup", onScaleEnd);
 
     const ro = new ResizeObserver(() => resizeChart());
     ro.observe(el);
 
     return () => {
       el.removeEventListener("wheel", stopFollow);
+      el.removeEventListener("wheel", onScaleEnd);
       el.removeEventListener("pointerdown", stopFollow);
+      el.removeEventListener("pointerup", onScaleEnd);
       ro.disconnect();
       setChartReady(false);
       chart.remove();
@@ -259,6 +332,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       pendingSellRef.current = null;
       gapBuyRef.current = null;
       gapSellRef.current = null;
+      priceLockRef.current = null;
+      lastBarRef.current = null;
     };
   }, []);
 
@@ -339,9 +414,41 @@ export function TradingChart(_props?: { refreshKey?: number }) {
         addLine(gapSellRef, g.level, { color: "#dc2626", lineStyle: 2, title: "Gap SELL" });
       }
     }
-    // Price lines can skew the scale — keep candles in view
-    series.priceScale().applyOptions({ autoScale: true });
+    fitPriceScale();
   }, [chartReady, barCount, snap.pending, snap.breakout_levels, snap.gap_levels]);
+
+  // Live tick → update forming candle immediately (header bid/ask already fast)
+  useEffect(() => {
+    if (!chartReady || tf !== "M1" || !candleRef.current) return;
+    const bid = snap.bid;
+    const ask = snap.ask;
+    const px =
+      bid != null && ask != null
+        ? (Number(bid) + Number(ask)) / 2
+        : bid != null
+          ? Number(bid)
+          : ask != null
+            ? Number(ask)
+            : NaN;
+    if (!Number.isFinite(px)) return;
+    const last = lastBarRef.current;
+    if (!last) return;
+    const high = Math.max(last.high, px);
+    const low = Math.min(last.low, px);
+    lastBarRef.current = { ...last, high, low, close: px };
+    try {
+      candleRef.current.update({
+        time: asUtc(last.time),
+        open: last.open,
+        high,
+        low,
+        close: px,
+      });
+      paintOhlc({ open: last.open, high, low, close: px });
+    } catch {
+      /* ignore — bar may have rolled */
+    }
+  }, [snap.bid, snap.ask, chartReady, tf]);
 
   useEffect(() => {
     let alive = true;
@@ -391,11 +498,18 @@ export function TradingChart(_props?: { refreshKey?: number }) {
         resizeChart();
         candleRef.current.setData(cdata);
         const last = rows[rows.length - 1];
+        lastBarRef.current = {
+          time: Math.floor(Number(last.time)),
+          open: Number(last.open),
+          high: Number(last.high),
+          low: Number(last.low),
+          close: Number(last.close),
+        };
         paintOhlc(last);
         setLoadError(null);
 
-        // Fit candles first — before magic/markers/lines (avoids empty scale)
-        candleRef.current.priceScale().applyOptions({ autoScale: true });
+        // Keep user price zoom if locked; otherwise normal auto-fit
+        fitPriceScale();
         if (autoScrollRef.current) {
           chartRef.current.timeScale().fitContent();
           const n = cdata.length;
@@ -424,11 +538,11 @@ export function TradingChart(_props?: { refreshKey?: number }) {
           candleRef.current.setMarkers([]);
         }
 
-        // Second frame: size can settle after flex layout — redraw + refit
+        // Second frame: size can settle after flex layout — redraw + keep lock
         requestAnimationFrame(() => {
           if (!alive || !chartRef.current || !candleRef.current) return;
           resizeChart();
-          candleRef.current.priceScale().applyOptions({ autoScale: true });
+          fitPriceScale();
           if (autoScrollRef.current) {
             const n = cdata.length;
             chartRef.current.timeScale().setVisibleLogicalRange({
@@ -446,8 +560,9 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     }
 
     // Wait one frame so chart refs exist after mount / Strict Mode remount
+    // M1 history poll 2s (ticks already patch forming bar via WS)
     const boot = window.setTimeout(load, 50);
-    const id = window.setInterval(load, tf === "M1" ? 5000 : 15000);
+    const id = window.setInterval(load, tf === "M1" ? 2000 : 15000);
     return () => {
       alive = false;
       window.clearTimeout(boot);
@@ -464,6 +579,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     const mid = (range.from + range.to) / 2;
     const half = ((range.to - range.from) / 2) * factor;
     ts.setVisibleLogicalRange({ from: mid - half, to: mid + half });
+    capturePriceLock();
     autoScrollRef.current = false;
     setAutoScroll(false);
   }
@@ -520,7 +636,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
             className="text-muted"
             onClick={() => {
               resizeChart();
-              candleRef.current?.priceScale().applyOptions({ autoScale: true });
+              clearPriceLock();
               chartRef.current?.timeScale().fitContent();
               chartRef.current?.timeScale().scrollToRealTime();
               autoScrollRef.current = true;

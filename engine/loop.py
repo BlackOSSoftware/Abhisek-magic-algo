@@ -422,23 +422,14 @@ class LiveEngine:
         for side in decision.step_close_sides:
             self._close_side(side, reason="STEP", fallback_price=decision.step_exit_price or o)
 
-        for side in decision.clear_pending_sides:
-            self.strategy.state.pending[side] = None
-
-        # Replace pending with a better stack level — cancel broker stop, no EXPIRED
-        for old in getattr(decision, "replaced_pendings", []) or []:
-            self._cancel_broker_pending(old)
-            self._emit(
-                "pending_replaced",
-                {
-                    "side": "BUY" if old.side == 1 else "SELL",
-                    "level": old.level,
-                    "bar_ts": old.bar_ts,
-                },
-            )
-
-        for p in decision.expired_pendings:
+        # Cancel MT5 stops for every clear (STEP / miss / invalidate).
+        # Must cancel BEFORE nulling — otherwise orphan BUY_STOP can fill later (19:42 false trade).
+        cancelled_tickets: set[int] = set()
+        for p in list(getattr(decision, "expired_pendings", []) or []):
             self._cancel_broker_pending(p)
+            t = getattr(p, "broker_ticket", None)
+            if t:
+                cancelled_tickets.add(int(t))
             self._emit(
                 "pending_expired",
                 {
@@ -454,6 +445,29 @@ class LiveEngine:
                     side="BUY" if p.side == 1 else "SELL",
                     status="EXPIRED",
                 )
+
+        for old in getattr(decision, "replaced_pendings", []) or []:
+            self._cancel_broker_pending(old)
+            t = getattr(old, "broker_ticket", None)
+            if t:
+                cancelled_tickets.add(int(t))
+            self._emit(
+                "pending_replaced",
+                {
+                    "side": "BUY" if old.side == 1 else "SELL",
+                    "level": old.level,
+                    "bar_ts": old.bar_ts,
+                },
+            )
+
+        for side in decision.clear_pending_sides:
+            # Safety: if expire list missed this side, still kill broker stop
+            orphan = self.strategy.state.pending.get(side)
+            if orphan is not None:
+                t = getattr(orphan, "broker_ticket", None)
+                if not t or int(t) not in cancelled_tickets:
+                    self._cancel_broker_pending(orphan)
+            self.strategy.state.pending[side] = None
 
         for p in decision.new_pending:
             self._emit(
@@ -590,20 +604,21 @@ class LiveEngine:
             )
             return
 
-        # Already-through fallback used market deal → book as filled now
-        live_orders = {int(o["ticket"]) for o in self.broker.pending_orders(magic_only=True)}
+        # Must remain a working pending stop — never treat as instant market fill.
+        live_orders = {int(o["ticket"]) for o in (self.broker.pending_orders(magic_only=True) or [])}
         if res.ticket and int(res.ticket) not in live_orders:
-            fill = {
-                "side": side,
-                "fill": float(res.price or level),
-                "sl": sl,
-                "tp": tp,
-                "signal_bar_ts": p.bar_ts,
-                "idem_key": f"{side}:{level}:{p.bar_ts}",
-                "lot": lot,
-            }
-            self.strategy.state.pending[side] = None
-            self._book_fill(fill, ticket=res.ticket, price=res.price)
+            # Broker returned an order id that is not a pending (unexpected) — do not chase-book
+            self._emit(
+                "pending_not_working",
+                {
+                    "side": "BUY" if side == 1 else "SELL",
+                    "level": level,
+                    "ticket": res.ticket,
+                    "comment": res.comment,
+                },
+            )
+            if self.strategy.state.pending.get(side) is p:
+                self.strategy.state.pending[side] = None
             return
 
         p.broker_ticket = int(res.ticket) if res.ticket else None
@@ -629,7 +644,7 @@ class LiveEngine:
             self.broker.cancel_pending_side(int(p.side))
 
     def _sync_broker_pendings(self) -> None:
-        """Detect stop fills; if pending vanished without fill and still live → refill."""
+        """Detect stop fills; refill only while local pending still armed; kill orphans."""
         if self.settings.sim_mode or not self.broker.connected:
             return
         orders = self.broker.pending_orders(magic_only=True)
@@ -640,6 +655,23 @@ class LiveEngine:
         if positions is None:
             return
         known_pos = {int(l.ticket or 0) for l in self.strategy.state.legs}
+
+        # Orphan MT5 stops (no local arm) must die — prevents false late fills
+        for o in orders:
+            side_i = int(o.get("side_i") or 0)
+            if side_i not in (1, -1):
+                continue
+            local = self.strategy.state.pending.get(side_i)
+            if local is not None:
+                continue
+            try:
+                self.broker.cancel_order(int(o["ticket"]))
+                self._emit(
+                    "pending_orphan_cancel",
+                    {"side": "BUY" if side_i == 1 else "SELL", "ticket": int(o["ticket"]), "level": o.get("price")},
+                )
+            except Exception:
+                pass
 
         for side in (1, -1):
             p = self.strategy.state.pending.get(side)
@@ -672,7 +704,7 @@ class LiveEngine:
                 self._book_fill(fill, ticket=int(pos["ticket"]), price=pos["price_open"])
                 continue
 
-            # Missed / cancelled at broker — refill same breakout while still enabled
+            # Broker reject / brief gap — refill only if still armed locally
             enabled = self.strategy.buy_enable if side == 1 else self.strategy.sell_enable
             if not enabled:
                 self.strategy.state.pending[side] = None
