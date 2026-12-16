@@ -38,7 +38,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             onToggle={toggleAlgo}
             onMenu={() => setMenuOpen(true)}
           />
-          <main className="flex-1 overflow-auto p-3 sm:p-4 pb-28 md:pb-4 relative">
+          <main className="flex-1 min-h-0 overflow-auto p-3 sm:p-4 pb-28 md:pb-4 relative">
             {children}
           </main>
         </div>

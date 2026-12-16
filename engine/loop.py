@@ -1600,15 +1600,21 @@ class LiveEngine:
                     raw["time"] = pd.to_datetime(raw["time"], utc=True) + pd.Timedelta(
                         hours=self._broker_offset
                     )
-                # Keep forming bar — normal live candle behaviour
-                df = raw.tail(bars).copy()
-                self._chart_cache = raw.iloc[:-1].tail(1000).copy() if len(raw) >= 2 else raw.copy()
+                # Closed bars for Magic/arms; append forming OHLC without arm flags (doc)
+                closed = raw.iloc[:-1].tail(bars).copy() if len(raw) >= 2 else raw.copy()
+                forming = raw.iloc[[-1]].copy() if len(raw) >= 1 else None
+                df = closed
+                self._chart_cache = closed.tail(1000).copy()
             except Exception:
                 df = None
+                forming = None
+        else:
+            forming = None
         if df is None or df.empty:
             if self._chart_cache is None or self._chart_cache.empty:
                 return []
             df = self._chart_cache.tail(bars)
+            forming = None
         try:
             from engine.arm_signals import parse_session_hhmm, strategy_arm_flags
             from engine.magic import compute_full
@@ -1651,6 +1657,22 @@ class LiveEngine:
                         else None,
                         "buy_signal": bool(buy_arm[i]),
                         "sell_signal": bool(sell_arm[i]),
+                    }
+                )
+            # Forming bar: OHLC only, never arm markers
+            if forming is not None and len(forming) == 1:
+                fr = forming.iloc[0]
+                out.append(
+                    {
+                        "time": int(pd.Timestamp(fr["time"]).timestamp()),
+                        "open": float(fr["open"]),
+                        "high": float(fr["high"]),
+                        "low": float(fr["low"]),
+                        "close": float(fr["close"]),
+                        "magic_trend": None,
+                        "is_bull": None,
+                        "buy_signal": False,
+                        "sell_signal": False,
                     }
                 )
             return out

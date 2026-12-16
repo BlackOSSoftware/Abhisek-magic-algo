@@ -385,15 +385,20 @@ def run_red_candle_backtest(
 ) -> tuple[list[dict], list[dict], dict]:
     """
     Single 1M Trend Magic step-line strategy, both sides, positions can stack:
-      - Line stepping down (bear) + every red candle -> SHORT at next bar open.
-        SL = running IST day high, target = entry - profit_target.
-      - Line stepping up (bull) + green candle breaking the previous high -> LONG.
-        SL = running IST day low, target = entry + profit_target.
-      - Each new entry needs |fill - last entry on that side| >= reentry_gap.
-      - The moment the line steps the other way, ALL open positions exit at that
-        bar's open. SL/TP are still checked intrabar.
-      - New trades only inside the IST session.
+      - STEP UP + green break + close>magic, or FLAT up-leg/no-leg + green break -> BUY arm.
+      - STEP DOWN + red + close<magic, or FLAT down-leg/no-leg + red -> SELL arm.
+      - Fill on later bars; directional reentry gap; SL day extreme; TP ± profit_target.
+      - Adverse Magic STEP flattens that side @ bar open (pending cancel too).
+      - New arms only inside the IST session.
     """
+    import sys
+    from pathlib import Path
+
+    _root = Path(__file__).resolve().parents[1]
+    if str(_root) not in sys.path:
+        sys.path.insert(0, str(_root))
+
+    from engine.arm_signals import decide_arm, gap_allows
     from timezone_utils import format_ist, in_ist_session
 
     empty_stats = {
@@ -605,23 +610,6 @@ def run_red_candle_backtest(
                         close_position(p, o, "STEP", t, ts)
                     positions[:] = [p for p in positions if p["side"] != adverse_side]
 
-        # Opposite candle after arm → miss / cancel unfilled pending
-        # (BUY then red, SELL then green). Skip if this bar already touched level.
-        for side in (1, -1):
-            p = pend[side]
-            if p == -1 or i <= p["i"]:
-                continue
-            level = p["level"]
-            touched = (h >= level) if side == 1 else (l <= level)
-            if touched:
-                continue
-            opposite = (side == 1 and red[i]) or (side == -1 and closes[i] > opens[i])
-            if not opposite:
-                continue
-            if last_arm_px[side] is not None and abs(float(last_arm_px[side]) - float(level)) < 1e-9:
-                last_arm_px[side] = last_entry[side]
-            pend[side] = -1
-
         # Intrabar SL / TP.
         keep = []
         for pos in positions:
@@ -637,6 +625,7 @@ def run_red_candle_backtest(
         positions[:] = keep
 
         # New step leg -> reset that side's re-entry gap reference.
+        prev_leg = leg_dir
         if step_up_now[i] and leg_dir != 1:
             leg_dir = 1
             last_entry[1] = None
@@ -645,25 +634,29 @@ def run_red_candle_backtest(
             leg_dir = -1
             last_entry[-1] = None
             last_arm_px[-1] = None
+        leg_just_flipped = leg_dir != prev_leg
 
-        # Arm — strict + reentry gap at arm time (same as live/chart)
+        # Arm — STEP/FLAT cases + gap; skip leg-flip bar (step confirm / exits only)
         if in_sess[i]:
             tv = trend_arr[i]
             if np.isfinite(tv):
-                if leg_dir == 1 and regime_up[i] and green_break[i] and closes[i] > tv:
-                    level = float(highs[i])
-                    ref = last_arm_px[1] if last_arm_px[1] is not None else last_entry[1]
-                    gap_ok = ref is None or (ref - level >= reentry_gap)
-                    if gap_ok:
-                        pend[1] = {"i": i, "level": level}
-                        last_arm_px[1] = level
-                elif leg_dir == -1 and regime_dn[i] and red[i] and closes[i] < tv:
-                    level = float(lows[i])
-                    ref = last_arm_px[-1] if last_arm_px[-1] is not None else last_entry[-1]
-                    gap_ok = ref is None or (level - ref >= reentry_gap)
-                    if gap_ok:
-                        pend[-1] = {"i": i, "level": level}
-                        last_arm_px[-1] = level
+                side = decide_arm(
+                    leg_dir=leg_dir,
+                    step_up=bool(step_up_now[i]),
+                    step_dn=bool(step_dn_now[i]),
+                    is_bull=bool(regime_up[i]),
+                    green_break=bool(green_break[i]),
+                    red=bool(red[i]),
+                    close=float(closes[i]),
+                    magic=float(tv),
+                    leg_just_flipped=leg_just_flipped,
+                )
+                if side != 0:
+                    level = float(highs[i] if side == 1 else lows[i])
+                    ref = last_arm_px[side] if last_arm_px[side] is not None else last_entry[side]
+                    if gap_allows(side, level, ref, reentry_gap):
+                        pend[side] = {"i": i, "level": level}
+                        last_arm_px[side] = level
 
     if positions and n > 0:
         close_all("EOD", float(closes[-1]), times[-1], int(unix[-1]))

@@ -1,14 +1,26 @@
 """
 Strategy ARM rules — single source of truth for LiveStrategy + chart + backtest.
 
-Strict:
-  BUY  → up-leg + bull Magic + green breakout + close ABOVE magic + reentry GAP
-  SELL → down-leg + bear Magic + red candle + close BELOW magic + reentry GAP
+Matches run_red_candle_backtest / LAST50 trade logic:
 
-Gap (directional, same as trade logic):
-  BUY  needs previous_buy - new_level >= reentry_gap  (stack lower)
-  SELL needs new_level - previous_sell >= reentry_gap (stack higher)
-  Previous = last ARM or last FILL on that side (resets on new step leg).
+BUY arm (after leg_dir update):
+  • Never arm on the bar where leg JUST flipped (step confirm + adverse exits only).
+  Case 1 — Magic STEP UP (leg already UP, not a fresh flip): green break + close > magic
+  Case 2 — Magic FLAT + up-leg: green break only (close > magic NOT required)
+  Case 3 — Magic FLAT + no leg: green break only
+
+SELL arm (mirror):
+  • Never arm on fresh leg-flip bar
+  Case 1 — STEP DOWN: red + close < magic
+  Case 2 — FLAT + down-leg: red only
+  Case 3 — FLAT + no leg: red only
+
+Gap (directional — Magic is NOT part of gap):
+  BUY  needs previous - new_level >= reentry_gap  (stack lower)
+  SELL needs new_level - previous >= reentry_gap (stack higher)
+  Previous = last ARM or last FILL; resets on new step leg.
+
+Pending cancel: adverse STEP only (no opposite-candle miss).
 """
 
 from __future__ import annotations
@@ -43,17 +55,39 @@ def decide_arm(
     magic: float,
     buy_enable: bool = True,
     sell_enable: bool = True,
+    leg_just_flipped: bool = False,
 ) -> int:
-    """Return +1 BUY, -1 SELL, 0 none. Call AFTER leg_dir update. Gap checked separately."""
+    """
+    Return +1 BUY, -1 SELL, 0 none. Call AFTER leg_dir update.
+
+    On the bar where leg flips (new STEP UP/DOWN confirm), return 0 — that bar
+    only handles adverse STEP exits; arm waits for a later signal candle.
+    ``is_bull`` kept for API compatibility.
+    """
     if magic != magic:  # NaN
         return 0
+    if leg_just_flipped:
+        return 0
+
     tv = float(magic)
     cl = float(close)
+    flat = (not step_up) and (not step_dn)
+    _ = is_bull
 
-    if buy_enable and leg_dir == 1 and is_bull and green_break and cl > tv:
-        return 1
-    if sell_enable and leg_dir == -1 and (not is_bull) and red and cl < tv:
-        return -1
+    if buy_enable and green_break:
+        # Case 1: STEP UP while already on up-leg (continuation step, not flip bar)
+        if step_up and leg_dir == 1 and cl > tv:
+            return 1
+        # Case 2 / 3: FLAT + up-leg or no leg
+        if flat and leg_dir in (0, 1):
+            return 1
+
+    if sell_enable and red:
+        if step_dn and leg_dir == -1 and cl < tv:
+            return -1
+        if flat and leg_dir in (0, -1):
+            return -1
+
     return 0
 
 
@@ -80,7 +114,7 @@ def strategy_arm_flags(
     """
     Returns (buy_arm, sell_arm).
     Simulates arm→fill so gap / last price stay consistent with live logic.
-    Chart markers = arms that passed GAP (not every green/red candle).
+    Chart markers = arms that passed GAP.
     """
     n = len(df)
     buy_arm = np.zeros(n, dtype=bool)
@@ -128,10 +162,9 @@ def strategy_arm_flags(
         in_sess = np.ones(n, dtype=bool)
 
     leg_dir = 0
-    # last price used for gap: updated on ARM and on FILL
     last_px: dict[int, Optional[float]] = {1: None, -1: None}
-    # pending: {side: (signal_i, level)} or None
     pend: dict[int, Optional[tuple[int, float]]] = {1: None, -1: None}
+    _ = pending_expire_bars
 
     for i in range(n):
         h, l, o = float(highs[i]), float(lows[i]), float(opens[i])
@@ -147,7 +180,6 @@ def strategy_arm_flags(
             hit = (h >= level) if side == 1 else (l <= level)
             if not hit:
                 continue
-            # Gap already enforced at ARM time — always take the fill
             fill = (o if o > level else level) if side == 1 else (o if o < level else level)
             last_px[side] = float(fill)
             pend[side] = None
@@ -158,33 +190,16 @@ def strategy_arm_flags(
         if step_dn[i]:
             pend[1] = None
 
-        # 2b) Opposite candle after arm → miss / cancel (BUY+red, SELL+green)
-        for side in (1, -1):
-            p = pend[side]
-            if p is None:
-                continue
-            sig_i, level = p
-            if i <= sig_i:
-                continue
-            touched = (h >= level) if side == 1 else (l <= level)
-            if touched:
-                continue
-            opposite = (side == 1 and bool(red[i])) or (side == -1 and closes[i] > opens[i])
-            if not opposite:
-                continue
-            if last_px[side] is not None and abs(float(last_px[side]) - float(level)) < 1e-9:
-                last_px[side] = None
-            pend[side] = None
-
         prev_leg = leg_dir
         leg_dir = update_leg_dir(leg_dir, bool(step_up[i]), bool(step_dn[i]))
-        if leg_dir != prev_leg:
+        leg_just_flipped = leg_dir != prev_leg
+        if leg_just_flipped:
             if leg_dir == 1:
                 last_px[1] = None
             elif leg_dir == -1:
                 last_px[-1] = None
 
-        # 3) Arm only if setup OK + GAP; keep standing miss unless better stack level
+        # 3) Arm (skip flip bar — step confirm / exits only)
         if not in_sess[i] or not np.isfinite(magic[i]):
             continue
         side = decide_arm(
@@ -198,6 +213,7 @@ def strategy_arm_flags(
             magic=float(magic[i]),
             buy_enable=buy_enable,
             sell_enable=sell_enable,
+            leg_just_flipped=leg_just_flipped,
         )
         if side == 0:
             continue
@@ -212,7 +228,7 @@ def strategy_arm_flags(
             continue
 
         pend[side] = (i, level)
-        last_px[side] = level  # gap reference moves so chart/live don't spam
+        last_px[side] = level
         if side == 1:
             buy_arm[i] = True
         else:

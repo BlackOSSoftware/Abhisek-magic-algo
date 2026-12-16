@@ -17,7 +17,7 @@ class PendingOrder:
     bar_ts: int
     signal_id: Optional[int] = None
     broker_ticket: Optional[int] = None
-    # True after expire without fill — gap ref restored so same zone can re-arm
+    # True if pending cancelled without fill (adverse STEP only; no opposite-candle miss)
     missed: bool = False
 
 
@@ -208,7 +208,7 @@ class LiveStrategy:
         if st.day_key != day_key:
             st.reset_day(day_key)
 
-        # Adverse STEP first (uses open as exit price)
+        # Adverse STEP first (uses open as exit price) — only pending cancel path (doc)
         for adverse_side, event in ((-1, step_up), (1, step_dn)):
             if not event:
                 continue
@@ -216,43 +216,11 @@ class LiveStrategy:
             d.clear_pending_sides.append(adverse_side)
             st.pending[adverse_side] = None
             if old_p is not None:
+                old_p.missed = True
                 d.expired_pendings.append(old_p)
             if any(leg.side == adverse_side for leg in st.legs):
                 d.step_close_sides.append(adverse_side)
                 d.step_exit_price = float(open_)
-
-        # Invalidate standing pending (miss) — cancel MT5 stop via expired_pendings.
-        # 1) Opposite candle: BUY+red / SELL+green (and level not touched this bar)
-        # 2) Magic disagree: BUY needs bull + close>magic; SELL needs bear + close<magic
-        # If this bar already touched the level, leave it for fill/sync (do not expire).
-        bull_now = bool(is_bull) if is_bull is not None else st.is_bull
-        for side in (1, -1):
-            p = st.pending.get(side)
-            if p is None:
-                continue
-            if int(p.bar_ts) >= int(bar_ts):
-                continue
-            touched = (high >= float(p.level)) if side == 1 else (low <= float(p.level))
-            if touched:
-                continue
-            opposite = (side == 1 and close < open_) or (side == -1 and close > open_)
-            magic_bad = False
-            if magic == magic:
-                tv = float(magic)
-                if side == 1:
-                    magic_bad = (not bull_now) or (close < tv)
-                else:
-                    magic_bad = bull_now or (close > tv)
-            if not opposite and not magic_bad:
-                continue
-            p.missed = True
-            # Allow re-arm in same zone after a true miss
-            ref = st.last_arm_px.get(side)
-            if ref is not None and abs(float(ref) - float(p.level)) < 1e-9:
-                st.last_arm_px[side] = st.last_entry.get(side)
-            d.clear_pending_sides.append(side)
-            d.expired_pendings.append(p)
-            st.pending[side] = None
 
         # Update day H/L
         if high > st.day_high:
@@ -265,7 +233,8 @@ class LiveStrategy:
 
         prev_leg = st.leg_dir
         st.leg_dir = update_leg_dir(st.leg_dir, step_up, step_dn)
-        if st.leg_dir != prev_leg:
+        leg_just_flipped = st.leg_dir != prev_leg
+        if leg_just_flipped:
             if st.leg_dir == 1:
                 st.last_entry[1] = None
                 st.last_arm_px[1] = None
@@ -282,7 +251,7 @@ class LiveStrategy:
         elif step_dn:
             st.is_bull = False
 
-        # Arm new entries — strict rules + GAP (shared with chart)
+        # Arm new entries — STEP/FLAT rules + GAP (skip leg-flip bar)
         if arms_enabled and in_session and magic == magic:  # finite magic
             import math
 
@@ -306,6 +275,7 @@ class LiveStrategy:
                 magic=float(magic),
                 buy_enable=self.buy_enable,
                 sell_enable=self.sell_enable,
+                leg_just_flipped=leg_just_flipped,
             )
             if side != 0:
                 level = float(high if side == 1 else low)
@@ -358,7 +328,7 @@ class LiveStrategy:
             if p is None:
                 continue
 
-            # Live: MT5 stop stays until fill, opposite-candle miss, or STEP — fill via broker sync
+            # Live: MT5 stop stays until fill or adverse STEP — fill via broker sync
             if self.use_broker_pending:
                 continue
 

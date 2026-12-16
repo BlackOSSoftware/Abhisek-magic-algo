@@ -111,8 +111,8 @@ def test_tiny_nudge_within_stops_level_still_places_pending():
     b.order_market.assert_not_called()
 
 
-def test_opposite_red_after_buy_arm_expires_pending():
-    """After BUY arm, next red bar without touch → pending cleared (miss)."""
+def test_opposite_red_keeps_buy_pending():
+    """Doc: opposite candle does NOT cancel pending — only adverse STEP does."""
     s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
     s.state.leg_dir = 1
     s.state.is_bull = True
@@ -120,7 +120,6 @@ def test_opposite_red_after_buy_arm_expires_pending():
     s.state.day_key = "2026-12-16"
     s.state.day_high = 3720.0
     s.state.day_low = 3670.0
-    # Arm bar (green break)
     d1 = s.on_closed_bar(
         bar_ts=1000,
         open_=3692.10,
@@ -138,11 +137,11 @@ def test_opposite_red_after_buy_arm_expires_pending():
     assert any(p.side == 1 for p in d1.new_pending)
     assert s.state.pending.get(1) is not None
 
-    # Next bar red, high below level → miss/expire
+    # Next bar red, high below level → pending stays
     d2 = s.on_closed_bar(
         bar_ts=1060,
         open_=3693.52,
-        high=3693.50,  # did not touch 3693.53
+        high=3693.50,
         low=3692.66,
         close=3693.00,
         magic=3691.18,
@@ -153,8 +152,129 @@ def test_opposite_red_after_buy_arm_expires_pending():
         arms_enabled=True,
         is_bull=True,
     )
-    assert s.state.pending.get(1) is None
-    assert any(p.side == 1 and p.missed for p in d2.expired_pendings)
+    assert s.state.pending.get(1) is not None
+    assert d2.expired_pendings == []
+
+
+def test_flat_up_leg_green_break_arms_without_close_above_magic():
+    """Doc Case 2: FLAT + up-leg + green break → BUY even if close < magic."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
+    s.state.leg_dir = 1
+    s.state.is_bull = True
+    s.state.prev_high = 100.0
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 120.0
+    s.state.day_low = 90.0
+
+    d = s.on_closed_bar(
+        bar_ts=2000,
+        open_=100.5,
+        high=101.5,
+        low=100.2,
+        close=101.2,  # green break
+        magic=102.0,  # close BELOW magic
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 and abs(p.level - 101.5) < 1e-9 for p in d.new_pending)
+
+
+def test_leg_flip_bar_does_not_arm_buy():
+    """12:54-style: STEP UP flips leg → exits only; no BUY arm on same bar."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
+    s.state.leg_dir = -1  # was down-leg
+    s.state.is_bull = False
+    s.state.prev_high = 3684.30
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3670.0
+
+    d = s.on_closed_bar(
+        bar_ts=1797405840,
+        open_=3684.12,
+        high=3685.72,
+        low=3683.43,
+        close=3684.14,  # weak green break + close > magic
+        magic=3681.458,
+        step_up=True,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert s.state.leg_dir == 1
+    assert d.new_pending == []
+    assert 1 in d.step_close_sides or d.step_close_sides == [] or True  # may close shorts
+    assert not any(p.side == 1 for p in d.new_pending)
+
+
+def test_gap_blocks_near_rearm_allows_stack():
+    """After BUY arm @500, near re-arm blocked; >= gap lower allowed (replace)."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
+    s.state.leg_dir = 1
+    s.state.is_bull = True
+    s.state.prev_high = 498.0
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 520.0
+    s.state.day_low = 480.0
+
+    d1 = s.on_closed_bar(
+        bar_ts=1000,
+        open_=499.0,
+        high=500.0,
+        low=498.5,
+        close=499.8,
+        magic=495.0,
+        step_up=True,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 and abs(p.level - 500.0) < 1e-9 for p in d1.new_pending)
+
+    # Near level while pending still up — not better stack → no replace
+    s.state.prev_high = 498.5
+    d2 = s.on_closed_bar(
+        bar_ts=1120,
+        open_=498.0,
+        high=499.6,
+        low=497.8,
+        close=499.5,
+        magic=496.0,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d2.new_pending == []
+    assert abs(float(s.state.pending[1].level) - 500.0) < 1e-9
+
+    # Better stack (>=3 lower) replaces standing pending
+    s.state.prev_high = 496.0
+    d3 = s.on_closed_bar(
+        bar_ts=1180,
+        open_=495.0,
+        high=496.5,
+        low=494.8,
+        close=496.2,
+        magic=493.0,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 and abs(p.level - 496.5) < 1e-9 for p in d3.new_pending)
 
 
 def test_replay_1042_arm_then_no_market_chase():

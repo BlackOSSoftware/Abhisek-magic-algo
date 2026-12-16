@@ -67,23 +67,14 @@ type ChartMark = {
 };
 
 /**
- * Only strict strategy ARM flags from chart candles (gap + expire already applied server-side).
- * No trade history / DB signal spam on the chart.
+ * Chart markers = server ARM flags only (STEP/FLAT + gap already applied in engine).
+ * Do NOT re-filter with close>magic / is_bull — that hid valid FLAT-case arms.
  */
 function strategyArmMarkers(rows: Candle[]): ChartMark[] {
   const marks: ChartMark[] = [];
   const closed = rows.length > 1 ? rows.slice(0, -1) : rows;
   for (const r of closed) {
-    const magic = r.magic_trend;
-    if (magic == null || !Number.isFinite(Number(magic))) continue;
-    const m = Number(magic);
-
-    if (
-      r.buy_signal &&
-      r.is_bull === true &&
-      r.close > r.open &&
-      r.close > m
-    ) {
+    if (r.buy_signal) {
       marks.push({
         time: asUtc(r.time) as Time,
         position: "belowBar",
@@ -92,12 +83,7 @@ function strategyArmMarkers(rows: Candle[]): ChartMark[] {
         text: "BUY",
       });
     }
-    if (
-      r.sell_signal &&
-      r.is_bull === false &&
-      r.close < r.open &&
-      r.close < m
-    ) {
+    if (r.sell_signal) {
       marks.push({
         time: asUtc(r.time) as Time,
         position: "aboveBar",
@@ -124,6 +110,10 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   const rangeRef = useRef<LogicalRange | null>(null);
   /** After user scales right price axis — keep this window when live price updates */
   const priceLockRef = useRef<{ min: number; max: number } | null>(null);
+  /** Last applied chart pixel size (avoid resize thrash) */
+  const sizeRef = useRef<{ w: number; h: number } | null>(null);
+  /** Pointer started on right price scale — only then lock price on release */
+  const priceScaleDragRef = useRef(false);
   /** Forming M1 bar — patched from live bid (MT5 rates are bid OHLC) */
   const lastBarRef = useRef<{
     time: number;
@@ -147,6 +137,10 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     if (!wrapRef.current || !chartRef.current) return;
     const w = Math.max(wrapRef.current.clientWidth, 200);
     const h = Math.max(wrapRef.current.clientHeight, 280);
+    // Skip no-op resizes — repeated applyOptions during scroll/poll was shrinking the pane
+    const prev = sizeRef.current;
+    if (prev && prev.w === w && prev.h === h) return;
+    sizeRef.current = { w, h };
     chartRef.current.applyOptions({ width: w, height: h });
   }
 
@@ -253,9 +247,27 @@ export function TradingChart(_props?: { refreshKey?: number }) {
         tickMarkFormatter: (t: Time, tickMarkType: number) =>
           formatIstTick(t as number, tickMarkType),
       },
+      // Wheel = pan history (not zoom). Zoom via +/- buttons or axis drag — prevents
+      // chart shrinking while scrolling back/forward through candles.
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: true,
+      },
+      handleScale: {
+        mouseWheel: false,
+        pinch: true,
+        axisPressedMouseMove: { time: true, price: true },
+        axisDoubleClickReset: { time: true, price: true },
+      },
       height: Math.max(el.clientHeight || 420, 320),
       width: Math.max(el.clientWidth || 600, 200),
     });
+    sizeRef.current = {
+      w: Math.max(el.clientWidth || 600, 200),
+      h: Math.max(el.clientHeight || 420, 320),
+    };
     const candles = chart.addCandlestickSeries({
       upColor: CANDLE_UP,
       downColor: CANDLE_DOWN,
@@ -326,20 +338,31 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       autoScrollRef.current = false;
       setAutoScroll(false);
     };
-    const onScaleEnd = () => capturePriceLock();
+    const onPointerDown = (e: PointerEvent) => {
+      stopFollow();
+      const rect = el.getBoundingClientRect();
+      // Right ~70px = price axis — only then capture vertical lock on release
+      priceScaleDragRef.current = e.clientX >= rect.right - 70;
+    };
+    const onPointerUp = () => {
+      if (priceScaleDragRef.current) {
+        capturePriceLock();
+      }
+      priceScaleDragRef.current = false;
+    };
     el.addEventListener("wheel", stopFollow, { passive: true });
-    el.addEventListener("wheel", onScaleEnd, { passive: true });
-    el.addEventListener("pointerdown", stopFollow);
-    el.addEventListener("pointerup", onScaleEnd);
+    el.addEventListener("pointerdown", onPointerDown);
+    el.addEventListener("pointerup", onPointerUp);
+    el.addEventListener("pointercancel", onPointerUp);
 
     const ro = new ResizeObserver(() => resizeChart());
     ro.observe(el);
 
     return () => {
       el.removeEventListener("wheel", stopFollow);
-      el.removeEventListener("wheel", onScaleEnd);
-      el.removeEventListener("pointerdown", stopFollow);
-      el.removeEventListener("pointerup", onScaleEnd);
+      el.removeEventListener("pointerdown", onPointerDown);
+      el.removeEventListener("pointerup", onPointerUp);
+      el.removeEventListener("pointercancel", onPointerUp);
       ro.disconnect();
       setChartReady(false);
       chart.remove();
@@ -351,6 +374,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       gapBuyRef.current = null;
       gapSellRef.current = null;
       priceLockRef.current = null;
+      sizeRef.current = null;
+      priceScaleDragRef.current = false;
       lastBarRef.current = null;
     };
   }, []);
