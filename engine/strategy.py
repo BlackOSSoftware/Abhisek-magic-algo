@@ -58,8 +58,6 @@ class StrategyState:
     last_entry: dict = field(default_factory=lambda: {1: None, -1: None})
     # Last ARM/FILL price for gap (stops signal spam); reset on new step leg
     last_arm_px: dict = field(default_factory=lambda: {1: None, -1: None})
-    # After trend flip: first arm must break this sticky swing (flip H / L)
-    await_break: dict = field(default_factory=lambda: {1: None, -1: None})
     pending: dict = field(default_factory=lambda: {1: None, -1: None})
     day_key: Optional[str] = None
     day_high: float = float("-inf")
@@ -230,15 +228,8 @@ class LiveStrategy:
         if low < st.day_low:
             st.day_low = float(low)
 
-        # New step leg → reset that side's re-entry gap + sticky flip break
-        from engine.arm_signals import (
-            bump_post_flip_break,
-            decide_arm,
-            gap_allows,
-            passes_post_flip_break,
-            seed_post_flip_break,
-            update_leg_dir,
-        )
+        # New step leg → reset that side's re-entry gap reference
+        from engine.arm_signals import decide_arm, gap_allows, update_leg_dir
 
         prev_leg = st.leg_dir
         st.leg_dir = update_leg_dir(st.leg_dir, step_up, step_dn)
@@ -250,7 +241,6 @@ class LiveStrategy:
             elif st.leg_dir == -1:
                 st.last_entry[-1] = None
                 st.last_arm_px[-1] = None
-            seed_post_flip_break(st.await_break, new_leg=st.leg_dir, high=high, low=low)
 
         st.magic = float(magic) if magic == magic else st.magic  # NaN-safe
         # Prefer CCI Magic color from indicator; fall back to step
@@ -261,13 +251,11 @@ class LiveStrategy:
         elif step_dn:
             st.is_bull = False
 
-        # Arm: STEP/FLAT + post-flip sticky break + GAP (skip leg-flip bar)
-        armed_now = False
+        # Arm new entries — STEP/FLAT rules + GAP (skip leg-flip bar)
         if arms_enabled and in_session and magic == magic:  # finite magic
             import math
 
             if not math.isfinite(magic):
-                bump_post_flip_break(st.await_break, high, low)
                 st.prev_high = float(high)
                 st.prev_low = float(low)
                 return d
@@ -289,7 +277,7 @@ class LiveStrategy:
                 sell_enable=self.sell_enable,
                 leg_just_flipped=leg_just_flipped,
             )
-            if side != 0 and passes_post_flip_break(side, high, low, st.await_break):
+            if side != 0:
                 level = float(high if side == 1 else low)
                 existing = st.pending.get(side)
                 # Already waiting on a missed target → keep it unless new level
@@ -302,7 +290,7 @@ class LiveStrategy:
                         else level > float(existing.level) + 1e-9
                     )
                 if better:
-                    # Gap vs last arm/fill — after TP, only re-enter if gap OK
+                    # Gap vs last arm/fill — do not spam signals inside gap
                     ref = st.last_arm_px.get(side)
                     if ref is None:
                         ref = st.last_entry.get(side)
@@ -313,13 +301,8 @@ class LiveStrategy:
                         armed = PendingOrder(side=side, level=level, bar_ts=bar_ts)
                         st.pending[armed.side] = armed
                         st.last_arm_px[side] = level
-                        st.await_break[side] = None  # first post-flip entry taken
                         d.new_pending.append(armed)
                         st.signals_today += 1
-                        armed_now = True
-
-        if not armed_now:
-            bump_post_flip_break(st.await_break, high, low)
 
         st.prev_high = float(high)
         st.prev_low = float(low)

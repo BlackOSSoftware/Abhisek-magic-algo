@@ -398,13 +398,7 @@ def run_red_candle_backtest(
     if str(_root) not in sys.path:
         sys.path.insert(0, str(_root))
 
-    from engine.arm_signals import (
-        bump_post_flip_break,
-        decide_arm,
-        gap_allows,
-        passes_post_flip_break,
-        seed_post_flip_break,
-    )
+    from engine.arm_signals import decide_arm, gap_allows
     from timezone_utils import format_ist, in_ist_session
 
     empty_stats = {
@@ -497,7 +491,6 @@ def run_red_candle_backtest(
     positions: list[dict] = []
     last_entry = {1: None, -1: None}
     last_arm_px = {1: None, -1: None}  # gap ref for arms (anti-spam)
-    await_break = {1: None, -1: None}  # sticky flip swing until first arm
     leg_dir = 0  # current step direction: 1 = up leg, -1 = down leg
     equity = float(initial_capital)
     peak_eq = equity
@@ -631,7 +624,7 @@ def run_red_candle_backtest(
                 keep.append(pos)
         positions[:] = keep
 
-        # New step leg -> reset that side's re-entry gap + sticky flip break.
+        # New step leg -> reset that side's re-entry gap reference.
         prev_leg = leg_dir
         if step_up_now[i] and leg_dir != 1:
             leg_dir = 1
@@ -642,11 +635,8 @@ def run_red_candle_backtest(
             last_entry[-1] = None
             last_arm_px[-1] = None
         leg_just_flipped = leg_dir != prev_leg
-        if leg_just_flipped:
-            seed_post_flip_break(await_break, new_leg=leg_dir, high=h, low=l)
 
-        # Arm — STEP/FLAT + post-flip sticky break + gap; skip flip bar
-        armed_now = False
+        # Arm — STEP/FLAT cases + gap; skip leg-flip bar (step confirm / exits only)
         if in_sess[i]:
             tv = trend_arr[i]
             if np.isfinite(tv):
@@ -661,16 +651,12 @@ def run_red_candle_backtest(
                     magic=float(tv),
                     leg_just_flipped=leg_just_flipped,
                 )
-                if side != 0 and passes_post_flip_break(side, h, l, await_break):
+                if side != 0:
                     level = float(highs[i] if side == 1 else lows[i])
                     ref = last_arm_px[side] if last_arm_px[side] is not None else last_entry[side]
                     if gap_allows(side, level, ref, reentry_gap):
                         pend[side] = {"i": i, "level": level}
                         last_arm_px[side] = level
-                        await_break[side] = None
-                        armed_now = True
-        if not armed_now:
-            bump_post_flip_break(await_break, h, l)
 
     if positions and n > 0:
         close_all("EOD", float(closes[-1]), times[-1], int(unix[-1]))

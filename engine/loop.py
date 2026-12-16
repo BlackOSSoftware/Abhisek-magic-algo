@@ -1453,10 +1453,7 @@ class LiveEngine:
                 }
             )
         if not any(b["side"] == "BUY" for b in breakout_levels):
-            # Prefer sticky post-flip high (must reclaim) over mere prev M1 high
-            gate = (getattr(st, "await_break", {}) or {}).get(1)
-            ph = gate if gate is not None else getattr(st, "prev_high", None)
-            kind = "flip_break" if gate is not None else "watch"
+            ph = getattr(st, "prev_high", None)
             if (
                 ph is not None
                 and ph == ph
@@ -1464,12 +1461,10 @@ class LiveEngine:
                 and (st.leg_dir == 1 or st.is_bull)
             ):
                 breakout_levels.append(
-                    {"side": "BUY", "level": float(ph), "kind": kind}
+                    {"side": "BUY", "level": float(ph), "kind": "watch"}
                 )
         if not any(b["side"] == "SELL" for b in breakout_levels):
-            gate = (getattr(st, "await_break", {}) or {}).get(-1)
-            pl = gate if gate is not None else getattr(st, "prev_low", None)
-            kind = "flip_break" if gate is not None else "watch"
+            pl = getattr(st, "prev_low", None)
             if (
                 pl is not None
                 and pl == pl
@@ -1477,7 +1472,7 @@ class LiveEngine:
                 and (st.leg_dir == -1 or st.is_bull is False)
             ):
                 breakout_levels.append(
-                    {"side": "SELL", "level": float(pl), "kind": kind}
+                    {"side": "SELL", "level": float(pl), "kind": "watch"}
                 )
         legs = []
         bid, ask = self.state.bid, self.state.ask
