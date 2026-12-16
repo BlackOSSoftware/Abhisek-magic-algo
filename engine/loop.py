@@ -298,8 +298,10 @@ class LiveEngine:
             elif self.magic.last_step_dn:
                 self.strategy.state.leg_dir = -1
 
-        # Pull open positions + working stops from MT5 (full stop → restart safe)
-        self._resync_broker_orders(emit=True)
+        # Pull open positions from MT5. Do NOT revive leftover pending stops —
+        # crash orphans / previous-session BUY_STOP@far levels (e.g. 3661) must
+        # not reappear as live arms on Start Algo. Fresh arms only on new bars.
+        self._resync_broker_orders(emit=True, adopt_pendings=False)
         self._restore_gap_from_trades()
         self._restore_today_stats_from_db()
         self._chart_cache = closed.tail(500).copy()
@@ -945,6 +947,20 @@ class LiveEngine:
                 }
             )
 
+    def _clear_all_magic_pendings(self, *, reason: str) -> int:
+        """Cancel every magic pending on MT5 and clear local arms."""
+        cancelled = 0
+        if not self.settings.sim_mode and self.broker.connected:
+            for side in (1, -1):
+                try:
+                    results = self.broker.cancel_pending_side(side) or []
+                    cancelled += sum(1 for r in results if getattr(r, "ok", False))
+                except Exception:
+                    pass
+        self.strategy.state.pending = {1: None, -1: None}
+        self._emit("pending_startup_cleared", {"reason": reason, "cancelled": cancelled})
+        return cancelled
+
     def _adopt_broker_pendings(self) -> bool:
         """Rebuild in-memory pending stops from live MT5 working orders."""
         if self.settings.sim_mode or not self.broker.connected:
@@ -1004,8 +1020,8 @@ class LiveEngine:
             )
         return changed
 
-    def _resync_broker_orders(self, *, emit: bool = False) -> None:
-        """Full reload of open positions + pending stops from MT5 (stop→restart)."""
+    def _resync_broker_orders(self, *, emit: bool = False, adopt_pendings: bool = True) -> None:
+        """Full reload of open positions from MT5; optionally adopt or clear pendings."""
         if self.settings.sim_mode or not self.broker.connected:
             return
         positions = self.broker.positions(magic_only=True)
@@ -1039,7 +1055,10 @@ class LiveEngine:
                     },
                 )
         self._leg_miss_counts.clear()
-        self._adopt_broker_pendings()
+        if adopt_pendings:
+            self._adopt_broker_pendings()
+        else:
+            self._clear_all_magic_pendings(reason="cold_start")
         self._refresh_state_from_strategy()
         if emit:
             self._emit(
@@ -1243,8 +1262,8 @@ class LiveEngine:
             self._emit("stop", {})
         elif name == "start":
             self._paused = False
-            # Re-detect open MT5 positions / pending stops after full stop
-            self._resync_broker_orders(emit=True)
+            # Re-detect open MT5 positions; clear leftover pendings (fresh session)
+            self._resync_broker_orders(emit=True, adopt_pendings=False)
             # Refresh session flag immediately (otherwise UI stays False until next M1 close)
             try:
                 sh, sm = self.settings.session_start_hm
