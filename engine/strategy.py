@@ -231,6 +231,9 @@ class LiveStrategy:
             if any(leg.side == adverse_side for leg in st.legs):
                 d.step_close_sides.append(adverse_side)
                 d.step_exit_price = float(open_)
+            # Entry closed by adverse STEP → wipe that side's reentry gap
+            st.last_entry[adverse_side] = None
+            st.last_arm_px[adverse_side] = None
 
         # Update day H/L
         if high > st.day_high:
@@ -371,15 +374,30 @@ class LiveStrategy:
             if side != 0:
                 # Logic 1 — opposite SIGNAL flattens the other side
                 opp = -int(side)
-                if any(leg.side == opp and leg.side not in closing for leg in st.legs):
+                opp_open = any(
+                    leg.side == opp and leg.side not in closing for leg in st.legs
+                )
+                old_opp = st.pending.get(opp)
+                # BUY↔SELL (or SELL↔BUY): reset gap so first entry after flip is free
+                side_flip = (
+                    opp_open
+                    or old_opp is not None
+                    or st.last_entry.get(opp) is not None
+                    or st.last_arm_px.get(opp) is not None
+                )
+                if opp_open:
                     d.signal_close_sides.append(opp)
                     d.step_exit_price = float(close)
-                old_opp = st.pending.get(opp)
                 if old_opp is not None:
                     old_opp.missed = True
                     d.expired_pendings.append(old_opp)
                     d.clear_pending_sides.append(opp)
                     st.pending[opp] = None
+                if side_flip:
+                    st.last_entry[opp] = None
+                    st.last_arm_px[opp] = None
+                    st.last_entry[side] = None
+                    st.last_arm_px[side] = None
 
                 # One trade only: already in BUY → no second BUY (same for SELL)
                 already_same = any(
@@ -400,6 +418,7 @@ class LiveStrategy:
                         if ref is None:
                             ref = st.last_entry.get(side)
                         # Logic 2 from flat skips gap; trend reentry still needs gap
+                        # (gap already wiped above on BUY↔SELL flip)
                         if from_flat or gap_allows(side, level, ref, self.reentry_gap):
                             if existing is not None:
                                 d.replaced_pendings.append(existing)

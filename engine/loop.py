@@ -308,10 +308,14 @@ class LiveEngine:
                 elif self.magic.last_step_dn:
                     self.strategy.state.leg_dir = -1
 
-        # Pull open positions from MT5. Do NOT revive leftover pending stops —
-        # crash orphans / previous-session BUY_STOP@far levels (e.g. 3661) must
-        # not reappear as live arms on Start Algo. Fresh arms only on new bars.
-        self._resync_broker_orders(emit=True, adopt_pendings=False)
+        # Pull open positions + adopt working magic pendings.
+        # Clearing stops on cold start caused live misses (17:51 SELL cancelled
+        # 14s after place). Orphans without a local arm still die in sync.
+        self._resync_broker_orders(emit=True, adopt_pendings=True)
+        try:
+            self._sync_broker_pendings()
+        except Exception:
+            pass
         # Align open TPs to current profit_target (e.g. 15→5 after settings change)
         self._sync_open_legs_tp_from_settings()
         self._restore_gap_from_trades()
@@ -618,6 +622,45 @@ class LiveEngine:
         )
         self.state.update(order_rtt_ms=res.rtt_ms)
         if not res.ok:
+            comment = str(res.comment or "")
+            # Stop already through (bar closed after breakout) — catch at market
+            # so the live signal is not missed (restart / late place).
+            if "already_through" in comment and not any(
+                leg.side == side for leg in self.strategy.state.legs
+            ):
+                mkt = self.broker.order_market(
+                    side=side,
+                    lot=lot,
+                    sl=sl,
+                    tp=tp,
+                    comment=f"TM{'B' if side == 1 else 'S'}X",
+                )
+                self.state.update(order_rtt_ms=mkt.rtt_ms)
+                if mkt.ok:
+                    fill_px = float(mkt.price or level)
+                    sl2, tp2 = self._pending_sl_tp(side, fill_px)
+                    fill = {
+                        "side": side,
+                        "fill": fill_px,
+                        "sl": float(sl2),
+                        "tp": float(tp2),
+                        "signal_bar_ts": p.bar_ts,
+                        "idem_key": f"{side}:{level}:{p.bar_ts}:catch",
+                        "lot": lot,
+                    }
+                    self.strategy.state.pending[side] = None
+                    self._book_fill(fill, ticket=mkt.ticket, price=fill_px)
+                    self._emit(
+                        "pending_catchup_market",
+                        {
+                            "side": "BUY" if side == 1 else "SELL",
+                            "level": level,
+                            "fill": fill_px,
+                            "ticket": mkt.ticket,
+                            "comment": comment,
+                        },
+                    )
+                    return
             # Clear memory pending so sync does not refill-spam every 2s
             if self.strategy.state.pending.get(side) is p or (
                 self.strategy.state.pending.get(side) is not None
@@ -1294,8 +1337,12 @@ class LiveEngine:
             self._emit("stop", {})
         elif name == "start":
             self._paused = False
-            # Re-detect open MT5 positions; clear leftover pendings (fresh session)
-            self._resync_broker_orders(emit=True, adopt_pendings=False)
+            # Re-detect open MT5 positions and keep working magic stop orders
+            self._resync_broker_orders(emit=True, adopt_pendings=True)
+            try:
+                self._sync_broker_pendings()
+            except Exception:
+                pass
             # Refresh session flag immediately (otherwise UI stays False until next M1 close)
             try:
                 sh, sm = self.settings.session_start_hm

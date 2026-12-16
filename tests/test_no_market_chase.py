@@ -498,6 +498,41 @@ def test_logic2_trigger_fires_on_step_up_when_blue_already_on():
     assert any(p.side == 1 and abs(p.level - 3660.91) < 1e-9 for p in d.new_pending)
 
 
+def test_buy_sell_flip_resets_gap_allows_first_entry():
+    """BUY↔SELL flip must wipe gap so first post-flip arm is not blocked (18:04-style)."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = 1
+    s.state.is_bull = True
+    s.state.color_streak = 5
+    s.state.prev_magic = 3657.0
+    s.state.prev_high = 3658.97
+    s.state.prev_was_green = True
+    # Old BUY gap ref would block 3659.27 (< 3pts below 3661.25)
+    s.state.last_entry = {1: 3661.25, -1: 3659.7}
+    s.state.last_arm_px = {1: 3661.25, -1: 3659.7}
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+    d = s.on_closed_bar(
+        bar_ts=1804,
+        open_=3658.30,
+        high=3659.27,
+        low=3658.05,
+        close=3658.68,
+        magic=3657.358,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d.new_pending, "flip should reset gap and allow BUY arm"
+    assert d.new_pending[0].side == 1
+    assert s.state.last_entry[-1] is None
+    assert s.state.last_arm_px[-1] is None
+
+
 def test_step_up_while_long_keeps_gap_blocks_near_rebuy():
     """17:04-style: STEP UP while in BUY must not wipe last_arm; after TP need gap."""
     from engine.strategy import PaperLeg

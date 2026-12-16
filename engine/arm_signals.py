@@ -26,6 +26,8 @@ Gap (after TP / same-side reentry — Magic is NOT part of gap):
   BUY  needs previous - new_level >= reentry_gap
   SELL needs new_level - previous >= reentry_gap
   Step leg-flip clears that side's gap so first post-step green/red can arm
+  BUY↔SELL flip (opposite signal / adverse STEP close) resets gap on both
+  sides so first entry after side change is not blocked by old refs
 """
 
 from __future__ import annotations
@@ -308,12 +310,14 @@ def strategy_arm_flags(
             pend[-1] = None
             in_pos[-1] = False
             entry_px[-1] = None
+            last_px[-1] = None  # entry closed → gap reset on that side
         if step_dn[i]:
             if in_pos[1] or pend[1] is not None or signal_side == 1:
                 _mark_exit(1, i)
             pend[1] = None
             in_pos[1] = False
             entry_px[1] = None
+            last_px[1] = None
 
         prev_leg = leg_dir
         leg_dir = update_leg_dir(leg_dir, bool(step_up[i]), bool(step_dn[i]))
@@ -397,11 +401,21 @@ def strategy_arm_flags(
             continue
         # Logic 1 — opposite SIGNAL exits other side (our arm, not MT5 history)
         opp = -int(side)
+        side_flip = (
+            in_pos[opp]
+            or pend[opp] is not None
+            or signal_side == opp
+            or last_px[opp] is not None
+        )
         if in_pos[opp] or pend[opp] is not None or signal_side == opp:
             _mark_exit(opp, i)
         in_pos[opp] = False
         pend[opp] = None
         entry_px[opp] = None
+        # BUY↔SELL flip: wipe gap so first entry after side change is free
+        if side_flip:
+            last_px[opp] = None
+            last_px[side] = None
         # One trade only: already in this side → no second entry
         if in_pos[side]:
             continue
