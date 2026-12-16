@@ -462,11 +462,24 @@ function Test-AlgoBrowserProcessAlive {
   return $null -ne ($browserProcesses | Select-Object -First 1)
 }
 
+function Clear-ConsoleInputBuffer {
+  # Drop leftover keypresses (esp. Enter) so startup taps don't stop the algo.
+  try {
+    while ([Console]::KeyAvailable) {
+      [void][Console]::ReadKey($true)
+    }
+  } catch {
+  }
+}
+
 function Wait-ForAlgoShutdownSignal {
   param([System.Diagnostics.Process]$BrowserProcess)
 
+  Clear-ConsoleInputBuffer
+
   if (-not $BrowserProcess) {
     Write-Host "Browser process handle missing. Press ENTER here to stop the algo." -ForegroundColor Yellow
+    Clear-ConsoleInputBuffer
     Read-Host | Out-Null
     return "manual"
   }
@@ -488,16 +501,25 @@ function Wait-ForAlgoShutdownSignal {
   if (-not $browserSeen) {
     Write-Host "Chrome window was not detected. Engine will keep running." -ForegroundColor Yellow
     Write-Host "Press ENTER in this window when you want to stop API + UI." -ForegroundColor Yellow
+    Clear-ConsoleInputBuffer
     Read-Host | Out-Null
     return "manual"
   }
+
+  # Ignore accidental Enter for a few seconds after the stack is ready.
+  $acceptEnterAfter = (Get-Date).AddSeconds(5)
+  Clear-ConsoleInputBuffer
 
   while ($true) {
     try {
       if ([Console]::KeyAvailable) {
         $key = [Console]::ReadKey($true)
         if ($key.Key -eq [ConsoleKey]::Enter) {
-          return "manual"
+          if ((Get-Date) -ge $acceptEnterAfter) {
+            return "manual"
+          }
+          # Still in grace period — discard and keep running.
+          continue
         }
       }
     } catch {
@@ -721,7 +743,8 @@ Write-Host "API:       $apiHealthUrl"
 Write-Host "API log:   $apiLog"
 Write-Host "UI log:    $uiLog"
 Write-Host ""
-Write-Host "Close the Chrome app or press ENTER here to stop API + UI safely."
+Write-Host "Close the Chrome app to stop API + UI safely."
+Write-Host "Or press ENTER here (after a few seconds) if you want to stop manually."
 $shutdownReason = Wait-ForAlgoShutdownSignal -BrowserProcess $browserProcess
 if ($shutdownReason -eq "browser") {
   Write-Host "Chrome closed. Stopping the complete algo stack..." -ForegroundColor Yellow
