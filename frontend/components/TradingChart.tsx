@@ -121,6 +121,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     high: number;
     low: number;
     close: number;
+    magic?: number | null;
   } | null>(null);
   /** True while crosshair is on a bar — freeze OHLC readout from tick overwrites */
   const ohlcHoverRef = useRef(false);
@@ -129,7 +130,13 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   const [barCount, setBarCount] = useState(0);
   const [buySide, setBuySide] = useState(true);
   const [chartReady, setChartReady] = useState(false);
-  const [ohlc, setOhlc] = useState<{ o: number; h: number; l: number; c: number } | null>(null);
+  const [ohlc, setOhlc] = useState<{
+    o: number;
+    h: number;
+    l: number;
+    c: number;
+    m?: number | null;
+  } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const lineKeyRef = useRef("");
 
@@ -145,15 +152,18 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   }
 
   function paintOhlc(
-    bar: { open: number; high: number; low: number; close: number },
+    bar: { open: number; high: number; low: number; close: number; magic?: number | null },
     opts?: { force?: boolean }
   ) {
     if (ohlcHoverRef.current && !opts?.force) return;
+    const magic =
+      bar.magic != null && Number.isFinite(Number(bar.magic)) ? Number(bar.magic) : null;
     setOhlc({
       o: Number(bar.open),
       h: Number(bar.high),
       l: Number(bar.low),
       c: Number(bar.close),
+      m: magic,
     });
   }
 
@@ -301,6 +311,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
 
     chart.subscribeCrosshairMove((param) => {
       const series = candleRef.current;
+      const magicSeries = magicRef.current;
       if (!series || !param?.time || !param.seriesData) {
         // Left chart / no bar — unlock readout and show forming candle again
         if (ohlcHoverRef.current) {
@@ -313,6 +324,13 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       const bar = param.seriesData.get(series) as
         | { open?: number; high?: number; low?: number; close?: number }
         | undefined;
+      const magicPt = magicSeries
+        ? (param.seriesData.get(magicSeries) as { value?: number } | undefined)
+        : undefined;
+      const magicVal =
+        magicPt?.value != null && Number.isFinite(Number(magicPt.value))
+          ? Number(magicPt.value)
+          : null;
       if (
         bar &&
         Number.isFinite(bar.open) &&
@@ -327,6 +345,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
             high: Number(bar.high),
             low: Number(bar.low),
             close: Number(bar.close),
+            magic: magicVal,
           },
           { force: true }
         );
@@ -554,18 +573,25 @@ export function TradingChart(_props?: { refreshKey?: number }) {
         resizeChart();
         candleRef.current.setData(cdata);
         const last = cdata[cdata.length - 1];
+        const lastRow = rows[rows.length - 1];
+        const lastMagic =
+          lastRow?.magic_trend != null && Number.isFinite(Number(lastRow.magic_trend))
+            ? Number(lastRow.magic_trend)
+            : null;
         lastBarRef.current = {
           time: Math.floor(Number(last.time)),
           open: Number(last.open),
           high: Number(last.high),
           low: Number(last.low),
           close: Number(last.close),
+          magic: lastMagic,
         };
         paintOhlc({
           open: Number(last.open),
           high: Number(last.high),
           low: Number(last.low),
           close: Number(last.close),
+          magic: lastMagic,
         });
         setLoadError(null);
 
@@ -688,6 +714,10 @@ export function TradingChart(_props?: { refreshKey?: number }) {
             {" · "}L <span className="text-muted">{ohlc.l.toFixed(2)}</span>
             {" · "}C{" "}
             <span className={ohlc.c >= ohlc.o ? "text-up" : "text-down"}>{ohlc.c.toFixed(2)}</span>
+            {" · "}M{" "}
+            <span className={buySide ? "text-[#2962FF]" : "text-[#FF5252]"}>
+              {ohlc.m != null ? ohlc.m.toFixed(2) : "—"}
+            </span>
           </span>
         ) : (
           <span className="ml-2 text-muted text-[11px]">OHLC —</span>
