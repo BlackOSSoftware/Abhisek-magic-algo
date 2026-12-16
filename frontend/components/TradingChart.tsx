@@ -124,7 +124,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   const rangeRef = useRef<LogicalRange | null>(null);
   /** After user scales right price axis — keep this window when live price updates */
   const priceLockRef = useRef<{ min: number; max: number } | null>(null);
-  /** Forming M1 bar — patched from live bid/ask so chart is not 5s laggy */
+  /** Forming M1 bar — patched from live bid (MT5 rates are bid OHLC) */
   const lastBarRef = useRef<{
     time: number;
     open: number;
@@ -132,6 +132,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     low: number;
     close: number;
   } | null>(null);
+  /** True while crosshair is on a bar — freeze OHLC readout from tick overwrites */
+  const ohlcHoverRef = useRef(false);
   const [tf, setTf] = useState<(typeof TFS)[number]>("M1");
   const [autoScroll, setAutoScroll] = useState(true);
   const [barCount, setBarCount] = useState(0);
@@ -148,7 +150,11 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     chartRef.current.applyOptions({ width: w, height: h });
   }
 
-  function paintOhlc(bar: { open: number; high: number; low: number; close: number }) {
+  function paintOhlc(
+    bar: { open: number; high: number; low: number; close: number },
+    opts?: { force?: boolean }
+  ) {
+    if (ohlcHoverRef.current && !opts?.force) return;
     setOhlc({
       o: Number(bar.open),
       h: Number(bar.high),
@@ -283,7 +289,15 @@ export function TradingChart(_props?: { refreshKey?: number }) {
 
     chart.subscribeCrosshairMove((param) => {
       const series = candleRef.current;
-      if (!series || !param?.time || !param.seriesData) return;
+      if (!series || !param?.time || !param.seriesData) {
+        // Left chart / no bar — unlock readout and show forming candle again
+        if (ohlcHoverRef.current) {
+          ohlcHoverRef.current = false;
+          const last = lastBarRef.current;
+          if (last) paintOhlc(last, { force: true });
+        }
+        return;
+      }
       const bar = param.seriesData.get(series) as
         | { open?: number; high?: number; low?: number; close?: number }
         | undefined;
@@ -294,12 +308,16 @@ export function TradingChart(_props?: { refreshKey?: number }) {
         Number.isFinite(bar.low) &&
         Number.isFinite(bar.close)
       ) {
-        paintOhlc({
-          open: Number(bar.open),
-          high: Number(bar.high),
-          low: Number(bar.low),
-          close: Number(bar.close),
-        });
+        ohlcHoverRef.current = true;
+        paintOhlc(
+          {
+            open: Number(bar.open),
+            high: Number(bar.high),
+            low: Number(bar.low),
+            close: Number(bar.close),
+          },
+          { force: true }
+        );
       }
     });
 
@@ -417,25 +435,19 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     fitPriceScale();
   }, [chartReady, barCount, snap.pending, snap.breakout_levels, snap.gap_levels]);
 
-  // Live tick → update forming candle immediately (header bid/ask already fast)
+  // Live tick → patch forming M1 candle from BID only (MT5 copy_rates OHLC is bid-based).
+  // Mid/ask was expanding H/L above real wicks, then the 2s poll snapped them back = flicker.
   useEffect(() => {
     if (!chartReady || tf !== "M1" || !candleRef.current) return;
     const bid = snap.bid;
-    const ask = snap.ask;
-    const px =
-      bid != null && ask != null
-        ? (Number(bid) + Number(ask)) / 2
-        : bid != null
-          ? Number(bid)
-          : ask != null
-            ? Number(ask)
-            : NaN;
+    const px = bid != null ? Number(bid) : NaN;
     if (!Number.isFinite(px)) return;
     const last = lastBarRef.current;
     if (!last) return;
     const high = Math.max(last.high, px);
     const low = Math.min(last.low, px);
-    lastBarRef.current = { ...last, high, low, close: px };
+    const next = { ...last, high, low, close: px };
+    lastBarRef.current = next;
     try {
       candleRef.current.update({
         time: asUtc(last.time),
@@ -444,11 +456,11 @@ export function TradingChart(_props?: { refreshKey?: number }) {
         low,
         close: px,
       });
-      paintOhlc({ open: last.open, high, low, close: px });
+      paintOhlc(next);
     } catch {
       /* ignore — bar may have rolled */
     }
-  }, [snap.bid, snap.ask, chartReady, tf]);
+  }, [snap.bid, chartReady, tf]);
 
   useEffect(() => {
     let alive = true;
@@ -488,16 +500,35 @@ export function TradingChart(_props?: { refreshKey?: number }) {
 
         const prevRange = chartRef.current.timeScale().getVisibleLogicalRange();
 
-        const cdata: CandlestickData[] = rows.map((r) => ({
-          time: asUtc(r.time),
-          open: Number(r.open),
-          high: Number(r.high),
-          low: Number(r.low),
-          close: Number(r.close),
-        }));
+        const prevLocal = lastBarRef.current;
+        const cdata: CandlestickData[] = rows.map((r, idx) => {
+          const t = Math.floor(Number(r.time));
+          let open = Number(r.open);
+          let high = Number(r.high);
+          let low = Number(r.low);
+          let close = Number(r.close);
+          // Forming bar only: merge local bid extremes so poll cannot shrink wicks
+          if (
+            idx === rows.length - 1 &&
+            tf === "M1" &&
+            prevLocal &&
+            prevLocal.time === t
+          ) {
+            high = Math.max(high, prevLocal.high);
+            low = Math.min(low, prevLocal.low);
+            // Prefer fresher live close if still on same minute
+            if (Number.isFinite(prevLocal.close)) {
+              close = prevLocal.close;
+              high = Math.max(high, close);
+              low = Math.min(low, close);
+            }
+            open = Number.isFinite(prevLocal.open) ? prevLocal.open : open;
+          }
+          return { time: asUtc(t), open, high, low, close };
+        });
         resizeChart();
         candleRef.current.setData(cdata);
-        const last = rows[rows.length - 1];
+        const last = cdata[cdata.length - 1];
         lastBarRef.current = {
           time: Math.floor(Number(last.time)),
           open: Number(last.open),
@@ -505,7 +536,12 @@ export function TradingChart(_props?: { refreshKey?: number }) {
           low: Number(last.low),
           close: Number(last.close),
         };
-        paintOhlc(last);
+        paintOhlc({
+          open: Number(last.open),
+          high: Number(last.high),
+          low: Number(last.low),
+          close: Number(last.close),
+        });
         setLoadError(null);
 
         // Keep user price zoom if locked; otherwise normal auto-fit
