@@ -99,18 +99,35 @@ function Update-ProjectCode {
     Write-Host "No upstream branch configured; skipping Git pull." -ForegroundColor Yellow
     return
   }
-  if ($behind -gt 0) {
-    Invoke-RequiredCommand -FilePath "git" -Arguments @("pull", "--ff-only") -Description "Downloading latest code..."
-    Write-Host "Code updated; restarting launcher with the new scripts..." -ForegroundColor Cyan
-    $relaunch = Start-Process -FilePath "powershell.exe" -ArgumentList @(
-      "-NoProfile",
-      "-ExecutionPolicy", "Bypass",
-      "-File", $PSCommandPath
-    ) -WorkingDirectory $root.Path -Wait -PassThru -NoNewWindow
-    exit $relaunch.ExitCode
-  } else {
-    Write-Host "Code is already up to date." -ForegroundColor Green
+  $ahead = [int](& git rev-list --count "@{u}..HEAD")
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "Could not compare with upstream; continuing with local code." -ForegroundColor Yellow
+    return
   }
+
+  if ($behind -eq 0 -and $ahead -eq 0) {
+    Write-Host "Code is already up to date." -ForegroundColor Green
+    return
+  }
+
+  if ($behind -gt 0 -and $ahead -eq 0) {
+    Invoke-RequiredCommand -FilePath "git" -Arguments @("pull", "--ff-only") -Description "Downloading latest code..."
+  } elseif ($behind -gt 0 -and $ahead -gt 0) {
+    # Clean tree already verified above — sync to remote when histories diverged.
+    Write-Host "Local branch diverged from remote; resetting to upstream..." -ForegroundColor Yellow
+    Invoke-RequiredCommand -FilePath "git" -Arguments @("reset", "--hard", "@{u}") -Description "Syncing to latest remote code..."
+  } else {
+    Write-Host "Local branch is ahead of remote; keeping local commits." -ForegroundColor Yellow
+    return
+  }
+
+  Write-Host "Code updated; restarting launcher with the new scripts..." -ForegroundColor Cyan
+  $relaunch = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+    "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
+    "-File", $PSCommandPath
+  ) -WorkingDirectory $root.Path -Wait -PassThru -NoNewWindow
+  exit $relaunch.ExitCode
 }
 
 function Ensure-PythonDependencies {
