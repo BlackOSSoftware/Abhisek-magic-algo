@@ -463,8 +463,9 @@ def run_red_candle_backtest(
     opens = rows["open"].to_numpy(dtype=float)
     closes = rows["close"].to_numpy(dtype=float)
     prev_high = np.concatenate(([np.nan], highs[:-1]))
+    prev_low = np.concatenate(([np.nan], lows[:-1]))
     green_break = (closes > opens) & (highs > prev_high)
-    red = closes < opens
+    red = (closes < opens) & (lows < prev_low)
     times = rows["time"].to_numpy()
     unix = _unix(rows["time"])
 

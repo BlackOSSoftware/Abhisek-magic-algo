@@ -27,9 +27,11 @@ bulls = tm["is_bull"].fillna(False).to_numpy(dtype=bool)
 prev_magic = np.concatenate(([np.nan], magic[:-1]))
 step_up = np.isfinite(magic) & np.isfinite(prev_magic) & (magic > prev_magic)
 step_dn = np.isfinite(magic) & np.isfinite(prev_magic) & (magic < prev_magic)
+lows = tm["low"].to_numpy(dtype=float)
 prev_high = np.concatenate(([np.nan], highs[:-1]))
+prev_low = np.concatenate(([np.nan], lows[:-1]))
 green_break = (closes > opens) & (highs > prev_high)
-red = closes < opens
+red = (closes < opens) & (lows < prev_low)
 
 false = 0
 leg_dir = 0

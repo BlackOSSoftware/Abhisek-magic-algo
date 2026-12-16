@@ -1,24 +1,18 @@
 """
 Strategy ARM rules — single source of truth for LiveStrategy + chart + backtest.
 
-Matches run_red_candle_backtest / LAST50 trade logic:
+BUY (Magic blue / is_bull):
+  • green candle + high > prev high + close > Magic (close above blue)
+  • Opposite SELL stays open until adverse STEP / SL (arm does not flatten it)
+  • Flip bar (leg just flipped): exits only — no new arm
 
-BUY arm (after leg_dir update):
-  • Never arm on the bar where leg JUST flipped (step confirm + adverse exits only).
-  Case 1 — Magic STEP UP (leg already UP, not a fresh flip): green break + close > magic
-  Case 2 — Magic FLAT + up-leg: green break only (close > magic NOT required)
-  Case 3 — Magic FLAT + no leg: green break only
+SELL (mirror, Magic red / not bull):
+  • red candle + low < prev low + close < Magic
 
-SELL arm (mirror):
-  • Never arm on fresh leg-flip bar
-  Case 1 — STEP DOWN: red + close < magic
-  Case 2 — FLAT + down-leg: red only
-  Case 3 — FLAT + no leg: red only
-
-Gap (directional — Magic is NOT part of gap):
-  BUY  needs previous - new_level >= reentry_gap  (stack lower)
-  SELL needs new_level - previous >= reentry_gap (stack higher)
-  Previous = last ARM or last FILL; resets on new step leg.
+Gap (after TP / same-side reentry — Magic is NOT part of gap):
+  BUY  needs previous - new_level >= reentry_gap
+  SELL needs new_level - previous >= reentry_gap
+  Previous = last ARM or last FILL; resets on new step leg for that side.
 
 Pending cancel: adverse STEP only (no opposite-candle miss).
 """
@@ -60,33 +54,24 @@ def decide_arm(
     """
     Return +1 BUY, -1 SELL, 0 none. Call AFTER leg_dir update.
 
-    On the bar where leg flips (new STEP UP/DOWN confirm), return 0 — that bar
-    only handles adverse STEP exits; arm waits for a later signal candle.
-    ``is_bull`` kept for API compatibility.
+    Flip bar: return 0 (STEP exits only). ``red`` means red + low-break.
+    ``leg_dir`` / step flags kept for callers; color + close vs Magic decide the arm.
     """
     if magic != magic:  # NaN
         return 0
     if leg_just_flipped:
         return 0
 
+    _ = (leg_dir, step_up, step_dn)
     tv = float(magic)
     cl = float(close)
-    flat = (not step_up) and (not step_dn)
-    _ = is_bull
 
-    if buy_enable and green_break:
-        # Case 1: STEP UP while already on up-leg (continuation step, not flip bar)
-        if step_up and leg_dir == 1 and cl > tv:
-            return 1
-        # Case 2 / 3: FLAT + up-leg or no leg
-        if flat and leg_dir in (0, 1):
-            return 1
-
-    if sell_enable and red:
-        if step_dn and leg_dir == -1 and cl < tv:
-            return -1
-        if flat and leg_dir in (0, -1):
-            return -1
+    # Blue line: green + high-break + close above Magic
+    if buy_enable and is_bull and green_break and cl > tv:
+        return 1
+    # Red line: red + low-break + close below Magic
+    if sell_enable and (not is_bull) and red and cl < tv:
+        return -1
 
     return 0
 
@@ -136,8 +121,9 @@ def strategy_arm_flags(
     step_up = np.isfinite(magic) & np.isfinite(prev_magic) & (magic > prev_magic)
     step_dn = np.isfinite(magic) & np.isfinite(prev_magic) & (magic < prev_magic)
     prev_high = np.concatenate(([np.nan], highs[:-1]))
+    prev_low = np.concatenate(([np.nan], lows[:-1]))
     green_break = (closes > opens) & (highs > prev_high)
-    red = closes < opens
+    red = (closes < opens) & (lows < prev_low)
 
     try:
         from shared.timezone_utils import in_ist_session

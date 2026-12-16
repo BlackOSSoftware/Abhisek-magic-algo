@@ -156,8 +156,8 @@ def test_opposite_red_keeps_buy_pending():
     assert d2.expired_pendings == []
 
 
-def test_flat_up_leg_green_break_arms_without_close_above_magic():
-    """Doc Case 2: FLAT + up-leg + green break → BUY even if close < magic."""
+def test_blue_requires_close_above_magic():
+    """Blue + green break but close below Magic → no BUY."""
     s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
     s.state.leg_dir = 1
     s.state.is_bull = True
@@ -180,7 +180,70 @@ def test_flat_up_leg_green_break_arms_without_close_above_magic():
         arms_enabled=True,
         is_bull=True,
     )
-    assert any(p.side == 1 and abs(p.level - 101.5) < 1e-9 for p in d.new_pending)
+    assert d.new_pending == []
+
+
+def test_1503_style_blue_green_close_above_arms_buy_keeps_sell():
+    """15:03-style: blue + green + high break + close > magic → BUY; open SELL not closed."""
+    from engine.strategy import PaperLeg
+
+    s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
+    s.state.leg_dir = -1  # still on prior sell leg color-wise until flip
+    s.state.is_bull = True
+    s.state.prev_high = 3660.63
+    s.state.prev_low = 3657.66
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3696.0
+    s.state.day_low = 3648.0
+    s.state.legs.append(
+        PaperLeg(side=-1, entry=3676.55, sl=3707.0, tp=3661.0, entry_ts=900, lot=0.3, ticket=1)
+    )
+
+    d = s.on_closed_bar(
+        bar_ts=1503,
+        open_=3660.38,
+        high=3661.61,
+        low=3659.65,
+        close=3660.96,  # green, above magic 3658.85, high break
+        magic=3658.854,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 and abs(p.level - 3661.61) < 1e-9 for p in d.new_pending)
+    assert d.step_close_sides == []  # SELL stays until flip/STEP
+    assert any(leg.side == -1 for leg in s.state.legs)
+
+
+def test_sell_mirror_red_close_below_magic():
+    """Red line + red low-break + close < magic → SELL."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
+    s.state.leg_dir = 1
+    s.state.is_bull = False
+    s.state.prev_high = 3665.0
+    s.state.prev_low = 3662.0
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3690.0
+    s.state.day_low = 3640.0
+
+    d = s.on_closed_bar(
+        bar_ts=3000,
+        open_=3661.5,
+        high=3661.8,
+        low=3659.0,  # low break
+        close=3659.5,  # red, below magic
+        magic=3660.0,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    assert any(p.side == -1 and abs(p.level - 3659.0) < 1e-9 for p in d.new_pending)
 
 
 def test_leg_flip_bar_does_not_arm_buy():

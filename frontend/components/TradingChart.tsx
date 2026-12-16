@@ -66,6 +66,12 @@ type ChartMark = {
   text: string;
 };
 
+type TpTrade = {
+  side?: string;
+  reason?: string;
+  exit_ts?: number | null;
+};
+
 /**
  * Chart markers = server ARM flags only (STEP/FLAT + gap already applied in engine).
  * Do NOT re-filter with close>magic / is_bull — that hid valid FLAT-case arms.
@@ -94,6 +100,42 @@ function strategyArmMarkers(rows: Candle[]): ChartMark[] {
     }
   }
   return marks;
+}
+
+/** TP hit tags: B TG (buy target) / S TG (sell target) on exit M1 bar. */
+function targetHitMarkers(trades: TpTrade[]): ChartMark[] {
+  const marks: ChartMark[] = [];
+  for (const t of trades) {
+    if (String(t.reason || "").toUpperCase() !== "TP") continue;
+    const exitTs = Number(t.exit_ts);
+    if (!Number.isFinite(exitTs) || exitTs <= 0) continue;
+    const barTs = Math.floor(exitTs / 60) * 60;
+    const side = String(t.side || "").toUpperCase();
+    if (side === "BUY") {
+      marks.push({
+        time: asUtc(barTs) as Time,
+        position: "aboveBar",
+        color: CANDLE_UP,
+        shape: "circle",
+        text: "B TG",
+      });
+    } else if (side === "SELL") {
+      marks.push({
+        time: asUtc(barTs) as Time,
+        position: "belowBar",
+        color: CANDLE_DOWN,
+        shape: "circle",
+        text: "S TG",
+      });
+    }
+  }
+  return marks;
+}
+
+function mergeChartMarkers(...groups: ChartMark[][]): ChartMark[] {
+  const all = groups.flat();
+  all.sort((a, b) => Number(a.time) - Number(b.time));
+  return all;
 }
 
 export function TradingChart(_props?: { refreshKey?: number }) {
@@ -517,7 +559,12 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       if (!chartReady || !candleRef.current || !chartRef.current) return;
       loading = true;
       try {
-        const res = await api.chartTail(500, tf);
+        const [res, tradesRes] = await Promise.all([
+          api.chartTail(500, tf),
+          tf === "M1"
+            ? api.trades(undefined).catch(() => ({ trades: [] as unknown[] }))
+            : Promise.resolve({ trades: [] as unknown[] }),
+        ]);
         if (!alive || !candleRef.current || !chartRef.current) return;
 
         // Ascending unique times required by lightweight-charts
@@ -616,7 +663,10 @@ export function TradingChart(_props?: { refreshKey?: number }) {
             // Per-point color: bull=#2962FF blue, bear=#FF5252 red (same as backtest)
             magicRef.current.setData(data);
             setBuySide(lastBuy);
-            candleRef.current.setMarkers(strategyArmMarkers(rows));
+            const tpMarks = targetHitMarkers((tradesRes.trades || []) as TpTrade[]);
+            candleRef.current.setMarkers(
+              mergeChartMarkers(strategyArmMarkers(rows), tpMarks)
+            );
           } catch (e) {
             console.error("magic/markers failed", e);
           }

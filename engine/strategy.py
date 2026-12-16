@@ -263,14 +263,17 @@ class LiveStrategy:
             green_break = (close > open_) and (
                 high > st.prev_high if st.prev_high == st.prev_high else False
             )
-            red = close < open_
+            # Mirror: red candle + low break of previous M1 low
+            red_break = (close < open_) and (
+                low < st.prev_low if st.prev_low == st.prev_low else False
+            )
             side = decide_arm(
                 leg_dir=st.leg_dir,
                 step_up=step_up,
                 step_dn=step_dn,
                 is_bull=st.is_bull,
                 green_break=green_break,
-                red=red,
+                red=red_break,
                 close=close,
                 magic=float(magic),
                 buy_enable=self.buy_enable,
