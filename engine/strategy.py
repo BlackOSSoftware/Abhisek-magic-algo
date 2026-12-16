@@ -42,6 +42,8 @@ class StrategyDecision:
 
     cancel_pending_sides: list[int] = field(default_factory=list)
     step_close_sides: list[int] = field(default_factory=list)  # close @ market (bar open / bid-ask)
+    # Opposite SIGNAL exit (BUY signal → flatten SELLs, and mirror)
+    signal_close_sides: list[int] = field(default_factory=list)
     step_exit_price: Optional[float] = None
     fills: list[dict] = field(default_factory=list)  # {side, fill, sl, tp, signal_bar_ts, idem_key}
     sl_tp_closes: list[dict] = field(default_factory=list)  # {ticket|leg_idx, price, reason}
@@ -65,6 +67,14 @@ class StrategyState:
     prev_high: float = float("nan")
     prev_low: float = float("nan")
     prev_magic: float = float("nan")
+    # Colour of previous closed candle — break only vs same-colour structure
+    prev_was_green: bool = False
+    prev_was_red: bool = False
+    # Logic 2 flat setup (touch bar); trigger on later break of this level
+    flat_setup_side: int = 0
+    flat_setup_level: Optional[float] = None
+    # Consecutive bars with same Magic color (1 = first turning bar)
+    color_streak: int = 0
     magic: float = float("nan")
     is_bull: bool = False
     legs: list[PaperLeg] = field(default_factory=list)
@@ -229,20 +239,29 @@ class LiveStrategy:
             st.day_low = float(low)
 
         # New step leg → reset that side's re-entry gap reference
-        from engine.arm_signals import decide_arm, gap_allows, update_leg_dir
+        from engine.arm_signals import (
+            decide_arm,
+            flat_touch_setup_side,
+            flat_touch_trigger,
+            gap_allows,
+            update_leg_dir,
+        )
 
         prev_leg = st.leg_dir
         st.leg_dir = update_leg_dir(st.leg_dir, step_up, step_dn)
         leg_just_flipped = st.leg_dir != prev_leg
+        # Reset gap only for a fresh side with NO open leg (don't wipe fill/TP gap ref)
         if leg_just_flipped:
-            if st.leg_dir == 1:
+            if st.leg_dir == 1 and not any(leg.side == 1 for leg in st.legs):
                 st.last_entry[1] = None
                 st.last_arm_px[1] = None
-            elif st.leg_dir == -1:
+            elif st.leg_dir == -1 and not any(leg.side == -1 for leg in st.legs):
                 st.last_entry[-1] = None
                 st.last_arm_px[-1] = None
 
         st.magic = float(magic) if magic == magic else st.magic  # NaN-safe
+        prev_bull = bool(st.is_bull)
+        had_color = st.prev_magic == st.prev_magic  # prior bar had Magic
         # Prefer CCI Magic color from indicator; fall back to step
         if is_bull is not None:
             st.is_bull = bool(is_bull)
@@ -250,65 +269,152 @@ class LiveStrategy:
             st.is_bull = True
         elif step_dn:
             st.is_bull = False
+        # First turning blue/red bar: no arm. Streak tracks established color.
+        color_just_flipped = had_color and (st.is_bull != prev_bull)
+        if color_just_flipped or st.color_streak <= 0:
+            st.color_streak = 1
+        else:
+            st.color_streak = int(st.color_streak) + 1
 
-        # Arm new entries — STEP/FLAT rules + GAP (skip leg-flip bar)
+        # Legs that STEP already marked closed this bar count as gone for "flat"
+        closing = set(d.step_close_sides)
+        is_flat = not any(leg.side not in closing for leg in st.legs)
+
+        # Arm: Logic2 flat-touch, else trend decide_arm; Logic1 opposite-signal exit
         if arms_enabled and in_session and magic == magic:  # finite magic
             import math
 
             if not math.isfinite(magic):
                 st.prev_high = float(high)
                 st.prev_low = float(low)
+                st.prev_was_green = bool(close > open_)
+                st.prev_was_red = bool(close < open_)
+                st.prev_magic = float(magic) if magic == magic else st.prev_magic
                 return d
 
-            green_break = (close > open_) and (
-                high > st.prev_high if st.prev_high == st.prev_high else False
+            # Trend: BUY breaks a GREEN bar's high; SELL breaks a RED bar's low
+            prev_hi_ok = st.prev_high == st.prev_high
+            prev_lo_ok = st.prev_low == st.prev_low
+            green_break = (
+                (close > open_)
+                and bool(st.prev_was_green)
+                and (high > st.prev_high if prev_hi_ok else False)
             )
-            # Mirror: red candle + low break of previous M1 low
-            red_break = (close < open_) and (
-                low < st.prev_low if st.prev_low == st.prev_low else False
+            red_break = (
+                (close < open_)
+                and bool(st.prev_was_red)
+                and (low < st.prev_low if prev_lo_ok else False)
             )
-            side = decide_arm(
-                leg_dir=st.leg_dir,
-                step_up=step_up,
-                step_dn=step_dn,
-                is_bull=st.is_bull,
-                green_break=green_break,
-                red=red_break,
-                close=close,
-                magic=float(magic),
-                buy_enable=self.buy_enable,
-                sell_enable=self.sell_enable,
-                leg_just_flipped=leg_just_flipped,
-            )
-            if side != 0:
-                level = float(high if side == 1 else low)
-                existing = st.pending.get(side)
-                # Already waiting on a missed target → keep it unless new level
-                # is a better stack (BUY lower / SELL higher) and clears gap.
-                better = True
-                if existing is not None:
-                    better = (
-                        level < float(existing.level) - 1e-9
-                        if side == 1
-                        else level > float(existing.level) + 1e-9
+
+            # Logic 2 — WITH Magic color + touch setup, then later break
+            want_setup = 1 if st.is_bull else -1
+            if not is_flat or (
+                st.flat_setup_side != 0 and st.flat_setup_side != want_setup
+            ):
+                st.flat_setup_side = 0
+                st.flat_setup_level = None
+
+            from_flat = False
+            side = 0
+            # Logic2 trigger may fire even on STEP bar if setup was already armed
+            # (blue already on — STEP UP must not eat the green break).
+            if not color_just_flipped:
+                side = flat_touch_trigger(
+                    is_flat=is_flat,
+                    is_bull=bool(st.is_bull),
+                    setup_side=int(st.flat_setup_side),
+                    setup_level=st.flat_setup_level,
+                    high=float(high),
+                    low=float(low),
+                    open_=float(open_),
+                    close=float(close),
+                    buy_enable=self.buy_enable,
+                    sell_enable=self.sell_enable,
+                )
+                if side != 0:
+                    from_flat = True
+                    st.flat_setup_side = 0
+                    st.flat_setup_level = None
+                elif not leg_just_flipped:
+                    setup_side, setup_lvl = flat_touch_setup_side(
+                        is_flat=is_flat,
+                        is_bull=bool(st.is_bull),
+                        high=float(high),
+                        low=float(low),
+                        open_=float(open_),
+                        close=float(close),
+                        magic=float(magic),
+                        buy_enable=self.buy_enable,
+                        sell_enable=self.sell_enable,
                     )
-                if better:
-                    # Gap vs last arm/fill — do not spam signals inside gap
-                    ref = st.last_arm_px.get(side)
-                    if ref is None:
-                        ref = st.last_entry.get(side)
-                    if gap_allows(side, level, ref, self.reentry_gap):
-                        if existing is not None:
-                            # Replace standing stop with better stack level (not a miss)
-                            d.replaced_pendings.append(existing)
-                        armed = PendingOrder(side=side, level=level, bar_ts=bar_ts)
-                        st.pending[armed.side] = armed
-                        st.last_arm_px[side] = level
-                        d.new_pending.append(armed)
-                        st.signals_today += 1
+                    if setup_side != 0 and setup_lvl is not None:
+                        st.flat_setup_side = int(setup_side)
+                        st.flat_setup_level = float(setup_lvl)
+
+            if side == 0:
+                side = decide_arm(
+                    leg_dir=st.leg_dir,
+                    step_up=step_up,
+                    step_dn=step_dn,
+                    is_bull=st.is_bull,
+                    green_break=green_break,
+                    red=red_break,
+                    close=close,
+                    magic=float(magic),
+                    buy_enable=self.buy_enable,
+                    sell_enable=self.sell_enable,
+                    leg_just_flipped=leg_just_flipped,
+                    color_just_flipped=color_just_flipped,
+                    color_streak=int(st.color_streak),
+                )
+
+            if side != 0:
+                # Logic 1 — opposite SIGNAL flattens the other side
+                opp = -int(side)
+                if any(leg.side == opp and leg.side not in closing for leg in st.legs):
+                    d.signal_close_sides.append(opp)
+                    d.step_exit_price = float(close)
+                old_opp = st.pending.get(opp)
+                if old_opp is not None:
+                    old_opp.missed = True
+                    d.expired_pendings.append(old_opp)
+                    d.clear_pending_sides.append(opp)
+                    st.pending[opp] = None
+
+                # One trade only: already in BUY → no second BUY (same for SELL)
+                already_same = any(
+                    leg.side == side and leg.side not in closing for leg in st.legs
+                )
+                if not already_same:
+                    level = float(high if side == 1 else low)
+                    existing = st.pending.get(side)
+                    better = True
+                    if existing is not None:
+                        better = (
+                            level < float(existing.level) - 1e-9
+                            if side == 1
+                            else level > float(existing.level) + 1e-9
+                        )
+                    if better:
+                        ref = st.last_arm_px.get(side)
+                        if ref is None:
+                            ref = st.last_entry.get(side)
+                        # Logic 2 from flat skips gap; trend reentry still needs gap
+                        if from_flat or gap_allows(side, level, ref, self.reentry_gap):
+                            if existing is not None:
+                                d.replaced_pendings.append(existing)
+                            armed = PendingOrder(side=side, level=level, bar_ts=bar_ts)
+                            st.pending[armed.side] = armed
+                            st.last_arm_px[side] = level
+                            d.new_pending.append(armed)
+                            st.signals_today += 1
 
         st.prev_high = float(high)
         st.prev_low = float(low)
+        st.prev_was_green = bool(close > open_)
+        st.prev_was_red = bool(close < open_)
+        if magic == magic:
+            st.prev_magic = float(magic)
         return d
 
     def on_tick(

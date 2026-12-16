@@ -113,4 +113,8 @@ export type Candle = {
   is_bull?: boolean | null;
   buy_signal?: boolean;
   sell_signal?: boolean;
+  /** Logic1: BUY flattened (STEP DOWN or SELL arm) */
+  exit_buy?: boolean;
+  /** Logic1: SELL flattened (STEP UP or BUY arm) */
+  exit_sell?: boolean;
 };

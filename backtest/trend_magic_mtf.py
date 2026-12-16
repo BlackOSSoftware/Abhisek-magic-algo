@@ -398,7 +398,12 @@ def run_red_candle_backtest(
     if str(_root) not in sys.path:
         sys.path.insert(0, str(_root))
 
-    from engine.arm_signals import decide_arm, gap_allows
+    from engine.arm_signals import (
+        decide_arm,
+        flat_touch_setup_side,
+        flat_touch_trigger,
+        gap_allows,
+    )
     from timezone_utils import format_ist, in_ist_session
 
     empty_stats = {
@@ -464,8 +469,10 @@ def run_red_candle_backtest(
     closes = rows["close"].to_numpy(dtype=float)
     prev_high = np.concatenate(([np.nan], highs[:-1]))
     prev_low = np.concatenate(([np.nan], lows[:-1]))
-    green_break = (closes > opens) & (highs > prev_high)
-    red = (closes < opens) & (lows < prev_low)
+    prev_was_green = np.concatenate(([False], closes[:-1] > opens[:-1]))
+    prev_was_red = np.concatenate(([False], closes[:-1] < opens[:-1]))
+    green_break = (closes > opens) & (highs > prev_high) & prev_was_green
+    red = (closes < opens) & (lows < prev_low) & prev_was_red
     times = rows["time"].to_numpy()
     unix = _unix(rows["time"])
 
@@ -493,6 +500,10 @@ def run_red_candle_backtest(
     last_entry = {1: None, -1: None}
     last_arm_px = {1: None, -1: None}  # gap ref for arms (anti-spam)
     leg_dir = 0  # current step direction: 1 = up leg, -1 = down leg
+    prev_bull = None  # track Magic color confirm bar
+    color_streak = 0
+    flat_setup_side = 0
+    flat_setup_level = None
     equity = float(initial_capital)
     peak_eq = equity
     max_dd_pct = 0.0
@@ -625,39 +636,105 @@ def run_red_candle_backtest(
                 keep.append(pos)
         positions[:] = keep
 
-        # New step leg -> reset that side's re-entry gap reference.
+        # New step leg -> reset gap only if that side has no open position.
         prev_leg = leg_dir
         if step_up_now[i] and leg_dir != 1:
             leg_dir = 1
-            last_entry[1] = None
-            last_arm_px[1] = None
+            if not any(p["side"] == 1 for p in positions):
+                last_entry[1] = None
+                last_arm_px[1] = None
         elif step_dn_now[i] and leg_dir != -1:
             leg_dir = -1
-            last_entry[-1] = None
-            last_arm_px[-1] = None
+            if not any(p["side"] == -1 for p in positions):
+                last_entry[-1] = None
+                last_arm_px[-1] = None
         leg_just_flipped = leg_dir != prev_leg
 
-        # Arm — STEP/FLAT cases + gap; skip leg-flip bar (step confirm / exits only)
+        bull_now = bool(regime_up[i])
+        color_just_flipped = prev_bull is not None and bull_now != prev_bull
+        if color_just_flipped or color_streak <= 0:
+            color_streak = 1
+        else:
+            color_streak += 1
+        prev_bull = bull_now
+
+        # Arm: Logic2 flat-touch, else trend arm; Logic1 opposite-signal flatten
         if in_sess[i]:
             tv = trend_arr[i]
             if np.isfinite(tv):
-                side = decide_arm(
-                    leg_dir=leg_dir,
-                    step_up=bool(step_up_now[i]),
-                    step_dn=bool(step_dn_now[i]),
-                    is_bull=bool(regime_up[i]),
-                    green_break=bool(green_break[i]),
-                    red=bool(red[i]),
-                    close=float(closes[i]),
-                    magic=float(tv),
-                    leg_just_flipped=leg_just_flipped,
-                )
+                is_flat = len(positions) == 0
+                want_setup = 1 if bull_now else -1
+                if not is_flat or (
+                    flat_setup_side != 0 and flat_setup_side != want_setup
+                ):
+                    flat_setup_side = 0
+                    flat_setup_level = None
+                from_flat = False
+                side = 0
+                if not color_just_flipped:
+                    side = flat_touch_trigger(
+                        is_flat=is_flat,
+                        is_bull=bull_now,
+                        setup_side=flat_setup_side,
+                        setup_level=flat_setup_level,
+                        high=h,
+                        low=l,
+                        open_=float(opens[i]),
+                        close=float(closes[i]),
+                    )
+                    if side != 0:
+                        from_flat = True
+                        flat_setup_side = 0
+                        flat_setup_level = None
+                    elif not leg_just_flipped:
+                        setup_side, setup_lvl = flat_touch_setup_side(
+                            is_flat=is_flat,
+                            is_bull=bull_now,
+                            high=h,
+                            low=l,
+                            open_=float(opens[i]),
+                            close=float(closes[i]),
+                            magic=float(tv),
+                        )
+                        if setup_side != 0 and setup_lvl is not None:
+                            flat_setup_side = int(setup_side)
+                            flat_setup_level = float(setup_lvl)
+                if side == 0:
+                    side = decide_arm(
+                        leg_dir=leg_dir,
+                        step_up=bool(step_up_now[i]),
+                        step_dn=bool(step_dn_now[i]),
+                        is_bull=bull_now,
+                        green_break=bool(green_break[i]),
+                        red=bool(red[i]),
+                        close=float(closes[i]),
+                        magic=float(tv),
+                        leg_just_flipped=leg_just_flipped,
+                        color_just_flipped=color_just_flipped,
+                        color_streak=color_streak,
+                    )
                 if side != 0:
-                    level = float(highs[i] if side == 1 else lows[i])
-                    ref = last_arm_px[side] if last_arm_px[side] is not None else last_entry[side]
-                    if gap_allows(side, level, ref, reentry_gap):
-                        pend[side] = {"i": i, "level": level}
-                        last_arm_px[side] = level
+                    # Logic 1 — opposite signal closes other side
+                    opp = -int(side)
+                    doomed = [p for p in positions if p["side"] == opp]
+                    for p in doomed:
+                        close_position(p, float(closes[i]), "SIGNAL", t, ts)
+                    positions[:] = [p for p in positions if p["side"] != opp]
+                    pend[opp] = -1
+
+                    # One trade only: already in this side → no second entry
+                    if any(p["side"] == side for p in positions):
+                        pass
+                    else:
+                        level = float(highs[i] if side == 1 else lows[i])
+                        ref = (
+                            last_arm_px[side]
+                            if last_arm_px[side] is not None
+                            else last_entry[side]
+                        )
+                        if from_flat or gap_allows(side, level, ref, reentry_gap):
+                            pend[side] = {"i": i, "level": level}
+                            last_arm_px[side] = level
 
     if positions and n > 0:
         close_all("EOD", float(closes[-1]), times[-1], int(unix[-1]))

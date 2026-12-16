@@ -1,20 +1,31 @@
 """
 Strategy ARM rules — single source of truth for LiveStrategy + chart + backtest.
 
-BUY (Magic blue / is_bull):
-  • green candle + high > prev high + close > Magic (close above blue)
-  • Opposite SELL stays open until adverse STEP / SL (arm does not flatten it)
-  • Flip bar (leg just flipped): exits only — no new arm
+Logic 1 — opposite exits:
+  • BUY signal OR Step UP  → close all SELL
+  • SELL signal OR Step DOWN → close all BUY
 
-SELL (mirror, Magic red / not bull):
-  • red candle + low < prev low + close < Magic
+One trade only:
+  • Max one open position: already in BUY → no second BUY; already in SELL → no second SELL
+  • Opposite signal may close then reverse
+
+Logic 2 — WITH the STEP trend (not against it), Magic touch then break:
+  • Down/red leg (leg_dir=-1): touch Magic + red → setup low; later red low-break → SELL
+  • Up/blue leg (leg_dir=+1): touch Magic + green → setup high; later green high-break → BUY
+  • No open opposite needed; still skips reentry gap
+  • Against-trend arms (e.g. BUY while leg still DOWN) are NOT Logic 2
+
+When Magic color is established (red→blue / blue→red):
+  • First turning bar (color confirm) → NO trade
+  • After blue is already on: green + high break + close > Magic → BUY
+  • After red is already on: red + low break + close < Magic → SELL
+  • Need a short color streak so one-bar CCI flicker does not arm
+  • No arm on STEP leg-flip bar either
 
 Gap (after TP / same-side reentry — Magic is NOT part of gap):
   BUY  needs previous - new_level >= reentry_gap
   SELL needs new_level - previous >= reentry_gap
-  Previous = last ARM or last FILL; resets on new step leg for that side.
-
-Pending cancel: adverse STEP only (no opposite-candle miss).
+  Step leg-flip clears that side's gap so first post-step green/red can arm
 """
 
 from __future__ import annotations
@@ -37,6 +48,69 @@ def gap_allows(side: int, level: float, last: Optional[float], reentry_gap: floa
     return (float(level) - float(last)) >= gap - 1e-9
 
 
+def magic_line_touched(high: float, low: float, magic: float) -> bool:
+    """True when candle range touches / crosses the Magic step line."""
+    if magic != magic:
+        return False
+    return float(low) - 1e-9 <= float(magic) <= float(high) + 1e-9
+
+
+def flat_touch_setup_side(
+    *,
+    is_flat: bool,
+    is_bull: bool,
+    high: float,
+    low: float,
+    open_: float,
+    close: float,
+    magic: float,
+    buy_enable: bool = True,
+    sell_enable: bool = True,
+) -> tuple[int, Optional[float]]:
+    """
+    Logic 2 setup: WITH Magic color + touch + red/green close.
+    Red regime → SELL setup; blue regime → BUY setup. No arm yet.
+    """
+    if not is_flat or not magic_line_touched(high, low, magic):
+        return 0, None
+    if sell_enable and (not is_bull) and close < open_:
+        return -1, float(low)
+    if buy_enable and is_bull and close > open_:
+        return 1, float(high)
+    return 0, None
+
+
+def flat_touch_trigger(
+    *,
+    is_flat: bool,
+    is_bull: bool,
+    setup_side: int,
+    setup_level: Optional[float],
+    high: float,
+    low: float,
+    open_: float,
+    close: float,
+    buy_enable: bool = True,
+    sell_enable: bool = True,
+) -> int:
+    """
+    Logic 2 trigger: break setup high/low, still WITH same Magic color.
+    """
+    if not is_flat or setup_side == 0 or setup_level is None:
+        return 0
+    if setup_side == -1 and is_bull:
+        return 0
+    if setup_side == 1 and not is_bull:
+        return 0
+    lvl = float(setup_level)
+    if setup_side == -1 and sell_enable and close < open_ and low < lvl - 1e-9:
+        return -1
+    if setup_side == 1 and buy_enable and close > open_ and high > lvl + 1e-9:
+        return 1
+    return 0
+
+
+
 def decide_arm(
     *,
     leg_dir: int,
@@ -50,26 +124,36 @@ def decide_arm(
     buy_enable: bool = True,
     sell_enable: bool = True,
     leg_just_flipped: bool = False,
+    color_just_flipped: bool = False,
+    color_streak: int = 1,
 ) -> int:
     """
-    Return +1 BUY, -1 SELL, 0 none. Call AFTER leg_dir update.
+    Return +1 BUY, -1 SELL, 0 none. Call AFTER leg_dir / color update.
 
-    Flip bar: return 0 (STEP exits only). ``red`` means red + low-break.
-    ``leg_dir`` / step flags kept for callers; color + close vs Magic decide the arm.
+    After Magic color is established (not first turn): blue → green break BUY,
+    red → red break SELL. ``color_streak`` counts consecutive same-color bars
+    (need >= 3 so first-turn + one-bar flicker do not arm).
     """
     if magic != magic:  # NaN
         return 0
-    if leg_just_flipped:
+    # First Magic color turn — no trade that bar
+    if color_just_flipped:
+        return 0
+    # STEP flip only blocks while color is still young (not yet established)
+    if leg_just_flipped and int(color_streak) < 3:
+        return 0
+    # First turning blue/red is streak 1; wait until color is clearly on
+    if int(color_streak) < 3:
         return 0
 
     _ = (leg_dir, step_up, step_dn)
     tv = float(magic)
     cl = float(close)
 
-    # Blue line: green + high-break + close above Magic
+    # Blue already on: green + high-break + close above Magic
     if buy_enable and is_bull and green_break and cl > tv:
         return 1
-    # Red line: red + low-break + close below Magic
+    # Red already on: red + low-break + close below Magic
     if sell_enable and (not is_bull) and red and cl < tv:
         return -1
 
@@ -95,17 +179,21 @@ def strategy_arm_flags(
     sell_enable: bool = True,
     reentry_gap: float = 3.0,
     pending_expire_bars: int = 1,
-) -> tuple[np.ndarray, np.ndarray]:
+    profit_target: float = 5.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Returns (buy_arm, sell_arm).
-    Simulates arm→fill so gap / last price stay consistent with live logic.
-    Chart markers = arms that passed GAP.
+    Returns (buy_arm, sell_arm, exit_buy, exit_sell).
+    Simulates arm→fill→TP so flat / gap stay consistent with live logic.
+    Chart markers = arms that passed rules (Logic2 skips gap).
+    exit_buy / exit_sell = Logic1 flatten (adverse STEP or opposite arm).
     """
     n = len(df)
     buy_arm = np.zeros(n, dtype=bool)
     sell_arm = np.zeros(n, dtype=bool)
+    exit_buy = np.zeros(n, dtype=bool)
+    exit_sell = np.zeros(n, dtype=bool)
     if n == 0 or "magic_trend" not in df.columns:
-        return buy_arm, sell_arm
+        return buy_arm, sell_arm, exit_buy, exit_sell
 
     opens = df["open"].to_numpy(dtype=float)
     highs = df["high"].to_numpy(dtype=float)
@@ -122,9 +210,11 @@ def strategy_arm_flags(
     step_dn = np.isfinite(magic) & np.isfinite(prev_magic) & (magic < prev_magic)
     prev_high = np.concatenate(([np.nan], highs[:-1]))
     prev_low = np.concatenate(([np.nan], lows[:-1]))
-    green_break = (closes > opens) & (highs > prev_high)
-    red = (closes < opens) & (lows < prev_low)
-
+    # Trend: break only vs previous same-colour candle
+    prev_was_green = np.concatenate(([False], closes[:-1] > opens[:-1]))
+    prev_was_red = np.concatenate(([False], closes[:-1] < opens[:-1]))
+    green_break = (closes > opens) & (highs > prev_high) & prev_was_green
+    red = (closes < opens) & (lows < prev_low) & prev_was_red
     try:
         from shared.timezone_utils import in_ist_session
 
@@ -148,12 +238,32 @@ def strategy_arm_flags(
         in_sess = np.ones(n, dtype=bool)
 
     leg_dir = 0
+    prev_bull: Optional[bool] = None
+    color_streak = 0
     last_px: dict[int, Optional[float]] = {1: None, -1: None}
     pend: dict[int, Optional[tuple[int, float]]] = {1: None, -1: None}
-    _ = pending_expire_bars
+    in_pos = {1: False, -1: False}
+    entry_px: dict[int, Optional[float]] = {1: None, -1: None}
+    flat_setup_side = 0
+    flat_setup_level: Optional[float] = None
+    # Last armed side (signal) — EXIT markers follow OUR signals, not MT5 fills.
+    # e.g. SELL arm 16:34 → BUY arm 16:51 paints EXIT S on the BUY bar.
+    signal_side = 0
+    pt = float(profit_target) if profit_target and float(profit_target) > 0 else 0.0
+    expire_after = max(1, int(pending_expire_bars))
+
+    def _mark_exit(side: int, i: int) -> None:
+        nonlocal signal_side
+        if side == 1:
+            exit_buy[i] = True
+        elif side == -1:
+            exit_sell[i] = True
+        if signal_side == side:
+            signal_side = 0
 
     for i in range(n):
         h, l, o = float(highs[i]), float(lows[i]), float(opens[i])
+        cl = float(closes[i])
 
         # 1) Fill standing pendings when price hits level
         for side in (1, -1):
@@ -163,46 +273,139 @@ def strategy_arm_flags(
             sig_i, level = p
             if i <= sig_i:
                 continue
+            # Expire missed pending (same as live pending_expire_bars)
+            if i - sig_i > expire_after:
+                pend[side] = None
+                continue
             hit = (h >= level) if side == 1 else (l <= level)
             if not hit:
                 continue
             fill = (o if o > level else level) if side == 1 else (o if o < level else level)
             last_px[side] = float(fill)
+            entry_px[side] = float(fill)
             pend[side] = None
+            in_pos[side] = True
 
-        # 2) Adverse step → cancel that side pending
+        # 1b) TP exit → flat again; keep last_px for reentry gap
+        if pt > 0:
+            for side in (1, -1):
+                if not in_pos[side] or entry_px[side] is None:
+                    continue
+                ent = float(entry_px[side])
+                hit_tp = (h >= ent + pt) if side == 1 else (l <= ent - pt)
+                if hit_tp:
+                    if last_px[side] is None:
+                        last_px[side] = ent
+                    in_pos[side] = False
+                    entry_px[side] = None
+                    if signal_side == side:
+                        signal_side = 0
+
+        # 2) Adverse step → cancel that side pending + flatten (Logic 1 STEP)
         if step_up[i]:
+            if in_pos[-1] or pend[-1] is not None or signal_side == -1:
+                _mark_exit(-1, i)
             pend[-1] = None
+            in_pos[-1] = False
+            entry_px[-1] = None
         if step_dn[i]:
+            if in_pos[1] or pend[1] is not None or signal_side == 1:
+                _mark_exit(1, i)
             pend[1] = None
+            in_pos[1] = False
+            entry_px[1] = None
 
         prev_leg = leg_dir
         leg_dir = update_leg_dir(leg_dir, bool(step_up[i]), bool(step_dn[i]))
         leg_just_flipped = leg_dir != prev_leg
+        # Don't wipe gap ref while still holding that side (fill→step same bar)
         if leg_just_flipped:
-            if leg_dir == 1:
+            if leg_dir == 1 and not in_pos[1]:
                 last_px[1] = None
-            elif leg_dir == -1:
+            elif leg_dir == -1 and not in_pos[-1]:
                 last_px[-1] = None
 
-        # 3) Arm (skip flip bar — step confirm / exits only)
+        bull_now = bool(bulls[i])
+        color_just_flipped = prev_bull is not None and bull_now != prev_bull
+        if color_just_flipped or color_streak <= 0:
+            color_streak = 1
+        else:
+            color_streak += 1
+        prev_bull = bull_now
+
         if not in_sess[i] or not np.isfinite(magic[i]):
             continue
-        side = decide_arm(
-            leg_dir=leg_dir,
-            step_up=bool(step_up[i]),
-            step_dn=bool(step_dn[i]),
-            is_bull=bool(bulls[i]),
-            green_break=bool(green_break[i]),
-            red=bool(red[i]),
-            close=float(closes[i]),
-            magic=float(magic[i]),
-            buy_enable=buy_enable,
-            sell_enable=sell_enable,
-            leg_just_flipped=leg_just_flipped,
-        )
+
+        is_flat = not in_pos[1] and not in_pos[-1]
+        want_setup = 1 if bull_now else -1
+        if not is_flat or (
+            flat_setup_side != 0 and flat_setup_side != want_setup
+        ):
+            flat_setup_side = 0
+            flat_setup_level = None
+        from_flat = False
+        side = 0
+        if not color_just_flipped:
+            side = flat_touch_trigger(
+                is_flat=is_flat,
+                is_bull=bull_now,
+                setup_side=flat_setup_side,
+                setup_level=flat_setup_level,
+                high=h,
+                low=l,
+                open_=o,
+                close=cl,
+                buy_enable=buy_enable,
+                sell_enable=sell_enable,
+            )
+            if side != 0:
+                from_flat = True
+                flat_setup_side = 0
+                flat_setup_level = None
+            elif not leg_just_flipped:
+                setup_side, setup_lvl = flat_touch_setup_side(
+                    is_flat=is_flat,
+                    is_bull=bull_now,
+                    high=h,
+                    low=l,
+                    open_=o,
+                    close=cl,
+                    magic=float(magic[i]),
+                    buy_enable=buy_enable,
+                    sell_enable=sell_enable,
+                )
+                if setup_side != 0 and setup_lvl is not None:
+                    flat_setup_side = int(setup_side)
+                    flat_setup_level = float(setup_lvl)
+        if side == 0:
+            side = decide_arm(
+                leg_dir=leg_dir,
+                step_up=bool(step_up[i]),
+                step_dn=bool(step_dn[i]),
+                is_bull=bull_now,
+                green_break=bool(green_break[i]),
+                red=bool(red[i]),
+                close=cl,
+                magic=float(magic[i]),
+                buy_enable=buy_enable,
+                sell_enable=sell_enable,
+                leg_just_flipped=leg_just_flipped,
+                color_just_flipped=color_just_flipped,
+                color_streak=color_streak,
+            )
         if side == 0:
             continue
+        # Logic 1 — opposite SIGNAL exits other side (our arm, not MT5 history)
+        opp = -int(side)
+        if in_pos[opp] or pend[opp] is not None or signal_side == opp:
+            _mark_exit(opp, i)
+        in_pos[opp] = False
+        pend[opp] = None
+        entry_px[opp] = None
+        # One trade only: already in this side → no second entry
+        if in_pos[side]:
+            continue
+
         level = float(highs[i] if side == 1 else lows[i])
         existing = pend[side]
         if existing is not None:
@@ -210,17 +413,19 @@ def strategy_arm_flags(
             better = (level < prev_lvl - 1e-9) if side == 1 else (level > prev_lvl + 1e-9)
             if not better:
                 continue
-        if not gap_allows(side, level, last_px[side], reentry_gap):
+        # Logic 2 from flat skips gap; trend reentry still needs gap
+        if not from_flat and not gap_allows(side, level, last_px[side], reentry_gap):
             continue
 
         pend[side] = (i, level)
         last_px[side] = level
+        signal_side = int(side)
         if side == 1:
             buy_arm[i] = True
         else:
             sell_arm[i] = True
 
-    return buy_arm, sell_arm
+    return buy_arm, sell_arm, exit_buy, exit_sell
 
 
 def parse_session_hhmm(start: str, end: str) -> dict:

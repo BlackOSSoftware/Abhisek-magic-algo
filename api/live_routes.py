@@ -307,6 +307,21 @@ def signals(status: Optional[str] = None, limit: int = 100) -> dict:
     return {"signals": q.list_signals(status=status, limit=limit)}
 
 
+@router.get("/trade-check")
+def trade_check(bars: int = 800) -> dict:
+    """
+    Live trade checker: chart EXIT/BUY/SELL signals vs DB signals + trades.
+    EXIT B/S must follow OUR signals (not MT5 history alone).
+    """
+    eng = get_engine()
+    bars = max(100, min(int(bars), 2000))
+    try:
+        report = eng.run_trade_check(bars=bars)
+    except Exception as exc:
+        raise HTTPException(503, f"trade_check failed: {exc}") from exc
+    return report
+
+
 @router.get("/symbols")
 def symbols(q: str = "", limit: int = 40) -> dict:
     """Search MT5 symbols for the Strategy symbol picker."""

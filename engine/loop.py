@@ -140,8 +140,15 @@ class LiveEngine:
                                     closed = df.iloc[:-1]
                                     self._chart_cache = closed.tail(500).copy()
                                     # Watch breakout = last closed bar high/low
-                                    self.strategy.state.prev_high = float(closed.iloc[-1]["high"])
-                                    self.strategy.state.prev_low = float(closed.iloc[-1]["low"])
+                                    last_c = closed.iloc[-1]
+                                    self.strategy.state.prev_high = float(last_c["high"])
+                                    self.strategy.state.prev_low = float(last_c["low"])
+                                    self.strategy.state.prev_was_green = float(last_c["close"]) > float(
+                                        last_c["open"]
+                                    )
+                                    self.strategy.state.prev_was_red = float(last_c["close"]) < float(
+                                        last_c["open"]
+                                    )
                                 # keep day extremes + magic side fresh for UI
                                 if self._chart_cache is not None and not self._chart_cache.empty:
                                     times = pd.to_datetime(self._chart_cache["time"], utc=True)
@@ -289,19 +296,24 @@ class LiveEngine:
                 self.strategy.state.day_key = day
                 self.strategy.state.day_high = float(today["high"].max())
                 self.strategy.state.day_low = float(today["low"].min())
-                self.strategy.state.prev_high = float(closed.iloc[-1]["high"])
-                self.strategy.state.prev_low = float(closed.iloc[-1]["low"])
-            self.strategy.state.magic = self.magic.last_magic
-            self.strategy.state.is_bull = self.magic.last_is_bull
-            if self.magic.last_step_up:
-                self.strategy.state.leg_dir = 1
-            elif self.magic.last_step_dn:
-                self.strategy.state.leg_dir = -1
+                last_c = closed.iloc[-1]
+                self.strategy.state.prev_high = float(last_c["high"])
+                self.strategy.state.prev_low = float(last_c["low"])
+                self.strategy.state.prev_was_green = float(last_c["close"]) > float(last_c["open"])
+                self.strategy.state.prev_was_red = float(last_c["close"]) < float(last_c["open"])
+                self.strategy.state.magic = self.magic.last_magic
+                self.strategy.state.is_bull = self.magic.last_is_bull
+                if self.magic.last_step_up:
+                    self.strategy.state.leg_dir = 1
+                elif self.magic.last_step_dn:
+                    self.strategy.state.leg_dir = -1
 
         # Pull open positions from MT5. Do NOT revive leftover pending stops —
         # crash orphans / previous-session BUY_STOP@far levels (e.g. 3661) must
         # not reappear as live arms on Start Algo. Fresh arms only on new bars.
         self._resync_broker_orders(emit=True, adopt_pendings=False)
+        # Align open TPs to current profit_target (e.g. 15→5 after settings change)
+        self._sync_open_legs_tp_from_settings()
         self._restore_gap_from_trades()
         self._restore_today_stats_from_db()
         self._chart_cache = closed.tail(500).copy()
@@ -420,9 +432,21 @@ class LiveEngine:
             is_bull=bool(upd.get("is_bull", False)),
         )
 
-        # STEP closes first
+        # STEP closes first, then opposite-SIGNAL exits (Logic 1)
         for side in decision.step_close_sides:
-            self._close_side(side, reason="STEP", fallback_price=decision.step_exit_price or o)
+            self._close_side(
+                side,
+                reason="STEP",
+                fallback_price=decision.step_exit_price or o,
+                exit_ts=bar_ts,
+            )
+        for side in getattr(decision, "signal_close_sides", []) or []:
+            self._close_side(
+                side,
+                reason="SIGNAL",
+                fallback_price=decision.step_exit_price or o,
+                exit_ts=bar_ts,
+            )
 
         # Cancel MT5 stops for every clear (STEP / miss / invalidate).
         # Must cancel BEFORE nulling — otherwise orphan BUY_STOP can fill later (19:42 false trade).
@@ -918,7 +942,8 @@ class LiveEngine:
             "lot": leg.lot,
             "reason": reason,
             "entry_ts": leg.entry_ts,
-            "exit_ts": int(time.time()),
+            # Prefer bar/deal ts so chart EXIT markers land on the right M1 candle
+            "exit_ts": int(cl.get("exit_ts") or time.time()),
             "magic": self.settings.magic,
             "signal_bar_ts": leg.signal_bar_ts,
             "day_key": self.strategy.state.day_key,
@@ -927,7 +952,13 @@ class LiveEngine:
             self.writer.push_trade(trade)
         self._emit("trade_closed", trade)
 
-    def _close_side(self, side: int, reason: str, fallback_price: float) -> None:
+    def _close_side(
+        self,
+        side: int,
+        reason: str,
+        fallback_price: float,
+        exit_ts: int | None = None,
+    ) -> None:
         removed = list(self.strategy.state.legs)
         # close broker first then book
         if not self.settings.sim_mode:
@@ -938,14 +969,15 @@ class LiveEngine:
             price = fallback_price
             if not self.settings.sim_mode and self.state.bid and self.state.ask:
                 price = self.state.bid if side == 1 else self.state.ask
-            self._close_leg(
-                {
-                    "ticket": leg.ticket,
-                    "side": side,
-                    "price": price,
-                    "reason": reason,
-                }
-            )
+            payload = {
+                "ticket": leg.ticket,
+                "side": side,
+                "price": price,
+                "reason": reason,
+            }
+            if exit_ts is not None:
+                payload["exit_ts"] = int(exit_ts)
+            self._close_leg(payload)
 
     def _clear_all_magic_pendings(self, *, reason: str) -> int:
         """Cancel every magic pending on MT5 and clear local arms."""
@@ -1344,8 +1376,52 @@ class LiveEngine:
                     self.state.update(symbol=resolved)
             except Exception as exc:
                 self._emit("symbol_resolve_failed", {"symbol": s.symbol, "error": str(exc)})
+        # profit_target change must move open MT5 TPs — else chart never sees B TG / S TG at 5pts
+        if "profit_target" in clean or "tp_mode" in clean or "tp_manual_price" in clean:
+            self._sync_open_legs_tp_from_settings()
         self.state.update(settings=s.to_public_dict(), magic=s.magic)
         self._emit("settings_reloaded", {"symbol": s.symbol})
+        self._refresh_state_from_strategy()
+        self._publish()
+
+    def _sync_open_legs_tp_from_settings(self) -> None:
+        """Push current profit_target onto open legs + MT5 (settings change / restart)."""
+        updated = 0
+        for leg in list(self.strategy.state.legs):
+            try:
+                new_tp = float(self.strategy._tp_for(int(leg.side), float(leg.entry)))
+            except Exception:
+                continue
+            old_tp = float(leg.tp)
+            if abs(old_tp - new_tp) < 1e-9:
+                continue
+            leg.tp = new_tp
+            updated += 1
+            if self.settings.sim_mode or not leg.ticket:
+                continue
+            try:
+                res = self.broker.modify_position_sl_tp(
+                    int(leg.ticket), sl=float(leg.sl), tp=new_tp
+                )
+                self.state.update(order_rtt_ms=res.rtt_ms)
+                self._emit(
+                    "tp_modified",
+                    {
+                        "ticket": int(leg.ticket),
+                        "side": "BUY" if leg.side == 1 else "SELL",
+                        "old_tp": old_tp,
+                        "tp": new_tp,
+                        "ok": bool(res.ok),
+                        "comment": res.comment,
+                    },
+                )
+            except Exception as exc:
+                self._emit(
+                    "tp_modify_failed",
+                    {"ticket": int(leg.ticket), "error": str(exc), "tp": new_tp},
+                )
+        if updated:
+            self._refresh_state_from_strategy()
 
     def _restore_gap_from_trades(self) -> None:
         """If flat after restart, seed gap refs from latest BUY/SELL fills in DB."""
@@ -1653,13 +1729,14 @@ class LiveEngine:
                 getattr(self.settings, "session_start", "06:00"),
                 getattr(self.settings, "session_end", "00:30"),
             )
-            buy_arm, sell_arm = strategy_arm_flags(
+            buy_arm, sell_arm, exit_buy, exit_sell = strategy_arm_flags(
                 tm,
                 **sess,
                 buy_enable=bool(getattr(self.settings, "buy_enable", True)),
                 sell_enable=bool(getattr(self.settings, "sell_enable", True)),
                 reentry_gap=float(getattr(self.settings, "reentry_gap", 3.0)),
                 pending_expire_bars=int(getattr(self.settings, "pending_expire_bars", 1)),
+                profit_target=float(getattr(self.settings, "profit_target", 5.0)),
             )
             out = []
             for i, (_, r) in enumerate(tm.iterrows()):
@@ -1676,6 +1753,8 @@ class LiveEngine:
                         else None,
                         "buy_signal": bool(buy_arm[i]),
                         "sell_signal": bool(sell_arm[i]),
+                        "exit_buy": bool(exit_buy[i]),
+                        "exit_sell": bool(exit_sell[i]),
                     }
                 )
             # Forming bar: OHLC only, never arm markers
@@ -1692,6 +1771,8 @@ class LiveEngine:
                         "is_bull": None,
                         "buy_signal": False,
                         "sell_signal": False,
+                        "exit_buy": False,
+                        "exit_sell": False,
                     }
                 )
             return out
@@ -1707,9 +1788,52 @@ class LiveEngine:
                     "close": float(r["close"]),
                     "buy_signal": False,
                     "sell_signal": False,
+                    "exit_buy": False,
+                    "exit_sell": False,
                 }
                 for _, r in df.iterrows()
             ]
+
+    def run_trade_check(self, *, bars: int = 800) -> dict:
+        """Compare chart signal flags vs DB signals/trades (live trade checker)."""
+        from engine.trade_checker import run_trade_check as _run
+
+        candles = self.chart_tail(bars=bars)
+        q = None
+        try:
+            from api.persistence import get_queries
+
+            q = get_queries(self.settings)
+        except Exception:
+            q = None
+        signals: list = []
+        trades: list = []
+        if q is not None:
+            try:
+                signals = q.list_signals(limit=500)
+            except Exception:
+                signals = []
+            try:
+                day = self.state.day_key
+                trades = (
+                    q.list_trades(day_key=day, limit=500)
+                    if day
+                    else q.list_trades(limit=500)
+                )
+            except Exception:
+                trades = []
+        report = _run(candles, signals=signals, trades=trades)
+        payload = report.to_dict()
+        self._emit(
+            "trade_check",
+            {
+                "ok": payload["ok"],
+                "errors": payload["errors"],
+                "warns": payload["warns"],
+                "bars": payload["bars"],
+            },
+        )
+        return payload
 
 
 # Process-wide singleton for API process co-location

@@ -116,7 +116,9 @@ def test_opposite_red_keeps_buy_pending():
     s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
     s.state.leg_dir = 1
     s.state.is_bull = True
+    s.state.color_streak = 5
     s.state.prev_high = 3691.0
+    s.state.prev_was_green = True
     s.state.day_key = "2026-12-16"
     s.state.day_high = 3720.0
     s.state.day_low = 3670.0
@@ -183,15 +185,18 @@ def test_blue_requires_close_above_magic():
     assert d.new_pending == []
 
 
-def test_1503_style_blue_green_close_above_arms_buy_keeps_sell():
-    """15:03-style: blue + green + high break + close > magic → BUY; open SELL not closed."""
+def test_blue_confirm_bar_no_green_count_later_green_arms():
+    """First red→blue turn: no BUY; after blue established, green break → BUY."""
     from engine.strategy import PaperLeg
 
     s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
-    s.state.leg_dir = -1  # still on prior sell leg color-wise until flip
-    s.state.is_bull = True
+    s.state.leg_dir = -1
+    s.state.is_bull = False  # was red
+    s.state.color_streak = 5
+    s.state.prev_magic = 3658.0
     s.state.prev_high = 3660.63
     s.state.prev_low = 3657.66
+    s.state.prev_was_green = True
     s.state.day_key = "2026-12-16"
     s.state.day_high = 3696.0
     s.state.day_low = 3648.0
@@ -199,12 +204,13 @@ def test_1503_style_blue_green_close_above_arms_buy_keeps_sell():
         PaperLeg(side=-1, entry=3676.55, sl=3707.0, tp=3661.0, entry_ts=900, lot=0.3, ticket=1)
     )
 
-    d = s.on_closed_bar(
-        bar_ts=1503,
-        open_=3660.38,
-        high=3661.61,
-        low=3659.65,
-        close=3660.96,  # green, above magic 3658.85, high break
+    # First turning blue — no arm
+    d0 = s.on_closed_bar(
+        bar_ts=1502,
+        open_=3658.31,
+        high=3660.63,
+        low=3657.66,
+        close=3660.39,
         magic=3658.854,
         step_up=False,
         step_dn=False,
@@ -213,18 +219,598 @@ def test_1503_style_blue_green_close_above_arms_buy_keeps_sell():
         arms_enabled=True,
         is_bull=True,
     )
-    assert any(p.side == 1 and abs(p.level - 3661.61) < 1e-9 for p in d.new_pending)
-    assert d.step_close_sides == []  # SELL stays until flip/STEP
-    assert any(leg.side == -1 for leg in s.state.legs)
+    assert d0.new_pending == []
+    assert s.state.is_bull is True
+    assert s.state.color_streak == 1
+
+    # 2nd blue bar — still early (streak < 3)
+    d1 = s.on_closed_bar(
+        bar_ts=1503,
+        open_=3660.38,
+        high=3660.9,
+        low=3659.65,
+        close=3660.5,
+        magic=3658.854,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d1.new_pending == []
+    assert s.state.color_streak == 2
+
+    # 3rd blue bar + green break → BUY (Logic1 closes SELL)
+    d2 = s.on_closed_bar(
+        bar_ts=1504,
+        open_=3660.4,
+        high=3661.61,
+        low=3660.2,
+        close=3660.96,
+        magic=3658.854,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 and abs(p.level - 3661.61) < 1e-9 for p in d2.new_pending)
+    assert -1 in d2.signal_close_sides
+
+
+def test_cci_blue_flicker_first_turn_does_not_arm_buy():
+    """First red→blue turn + next bar (streak < 3) must NOT arm BUY."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = -1
+    s.state.is_bull = False
+    s.state.color_streak = 3
+    s.state.prev_magic = 3651.2
+    s.state.prev_high = 3650.23
+    s.state.prev_low = 3648.84
+    s.state.prev_was_green = False
+    s.state.prev_was_red = True
+    s.state.last_arm_px = {1: 3653.69, -1: None}
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+
+    d0 = s.on_closed_bar(
+        bar_ts=1644,
+        open_=3649.16,
+        high=3651.5,
+        low=3648.96,
+        close=3651.23,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d0.new_pending == []
+
+    d1 = s.on_closed_bar(
+        bar_ts=1645,
+        open_=3651.28,
+        high=3652.06,
+        low=3651.26,
+        close=3651.8,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d1.new_pending == []
+
+
+def test_step_up_clears_gap_first_green_arms():
+    """After real STEP UP (blue leg), first green break arms even if old last_arm is near."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = -1
+    s.state.is_bull = False
+    s.state.prev_magic = 3650.0
+    s.state.prev_high = 3650.23
+    s.state.prev_low = 3648.84
+    s.state.prev_was_green = False
+    s.state.prev_was_red = True
+    s.state.last_arm_px = {1: 3653.69, -1: None}
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+
+    d0 = s.on_closed_bar(
+        bar_ts=1644,
+        open_=3649.16,
+        high=3651.5,
+        low=3648.96,
+        close=3651.23,
+        magic=3651.2,  # step up vs prev_magic
+        step_up=True,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d0.new_pending == []
+    assert s.state.leg_dir == 1
+    assert s.state.last_arm_px[1] is None
+    # Blue already established after turn + wait
+    s.state.color_streak = 5
+
+    d1 = s.on_closed_bar(
+        bar_ts=1645,
+        open_=3651.28,
+        high=3652.06,
+        low=3651.26,
+        close=3651.8,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 and abs(p.level - 3652.06) < 1e-9 for p in d1.new_pending)
+
+
+def test_buy_high_break_requires_prev_green_not_red():
+    """16:10-style: green breaking a RED bar high must NOT arm BUY."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = 1
+    s.state.is_bull = True
+    s.state.prev_magic = 3654.3
+    s.state.prev_high = 3656.56  # 16:09 red high
+    s.state.prev_low = 3654.8
+    s.state.prev_was_green = False
+    s.state.prev_was_red = True
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+    d = s.on_closed_bar(
+        bar_ts=1610,
+        open_=3655.34,
+        high=3656.97,
+        low=3655.03,
+        close=3656.1,
+        magic=3654.302,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d.new_pending == []
+
+
+def test_logic1_buy_signal_closes_all_sells():
+    """Logic 1: BUY signal flattens open SELLs (mirror of Step UP)."""
+    from engine.strategy import PaperLeg
+
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = 1
+    s.state.is_bull = True
+    s.state.color_streak = 5
+    s.state.prev_magic = 3660.0
+    s.state.prev_high = 3660.0
+    s.state.prev_low = 3658.0
+    s.state.prev_was_green = True
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+    s.state.legs.append(
+        PaperLeg(side=-1, entry=3670.0, sl=3680.0, tp=3665.0, entry_ts=1, lot=0.3, ticket=11)
+    )
+    d = s.on_closed_bar(
+        bar_ts=2000,
+        open_=3660.5,
+        high=3662.0,
+        low=3660.2,
+        close=3661.8,
+        magic=3659.0,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 for p in d.new_pending)
+    assert -1 in d.signal_close_sides
+
+
+def test_no_second_buy_while_already_long():
+    """Already in BUY → another BUY signal must NOT arm a second trade."""
+    from engine.strategy import PaperLeg
+
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = 1
+    s.state.is_bull = True
+    s.state.color_streak = 5
+    s.state.prev_magic = 3650.0
+    s.state.prev_high = 3652.0
+    s.state.prev_low = 3650.0
+    s.state.prev_was_green = True
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+    s.state.legs.append(
+        PaperLeg(side=1, entry=3651.0, sl=3640.0, tp=3660.0, entry_ts=1, lot=0.25, ticket=22)
+    )
+    d = s.on_closed_bar(
+        bar_ts=2100,
+        open_=3652.5,
+        high=3654.0,
+        low=3652.2,
+        close=3653.5,
+        magic=3650.0,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d.new_pending == []
+    assert s.state.pending.get(1) is None
+
+
+def test_logic2_trigger_fires_on_step_up_when_blue_already_on():
+    """17:43-style: blue already on + Logic2 setup → STEP UP bar still triggers BUY."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = -1
+    s.state.is_bull = True
+    s.state.color_streak = 5  # blue already established
+    s.state.flat_setup_side = 1
+    s.state.flat_setup_level = 3659.29  # 17:40 touch+green setup
+    s.state.prev_magic = 3656.828
+    s.state.prev_high = 3659.09
+    s.state.prev_low = 3657.68
+    s.state.prev_was_green = True
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+    s.state.legs.clear()
+    s.state.last_arm_px = {1: None, -1: None}
+
+    d = s.on_closed_bar(
+        bar_ts=1743,
+        open_=3659.01,
+        high=3660.91,
+        low=3658.9,
+        close=3660.47,
+        magic=3656.99,
+        step_up=True,  # STEP UP same bar — must not eat Logic2 trigger
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 and abs(p.level - 3660.91) < 1e-9 for p in d.new_pending)
+
+
+def test_step_up_while_long_keeps_gap_blocks_near_rebuy():
+    """17:04-style: STEP UP while in BUY must not wipe last_arm; after TP need gap."""
+    from engine.strategy import PaperLeg
+
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = -1
+    s.state.is_bull = True
+    s.state.color_streak = 5
+    s.state.prev_magic = 3651.0
+    s.state.prev_high = 3652.0
+    s.state.prev_was_green = True
+    s.state.last_arm_px = {1: 3653.28, -1: None}
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+    s.state.legs.append(
+        PaperLeg(side=1, entry=3653.28, sl=3640.0, tp=3658.28, entry_ts=1, lot=0.25, ticket=33)
+    )
+    # STEP UP flips leg to BUY while still long — gap ref must stay
+    d0 = s.on_closed_bar(
+        bar_ts=1652,
+        open_=3653.1,
+        high=3654.49,
+        low=3652.79,
+        close=3654.23,
+        magic=3651.308,
+        step_up=True,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert s.state.leg_dir == 1
+    assert abs(float(s.state.last_arm_px[1]) - 3653.28) < 1e-9
+    assert d0.new_pending == []
+
+    # Flat after manual close of leg — near re-buy above last_arm blocked by gap
+    s.state.legs.clear()
+    s.state.color_streak = 5
+    d1 = s.on_closed_bar(
+        bar_ts=1704,
+        open_=3658.07,
+        high=3659.21,
+        low=3657.22,
+        close=3659.03,
+        magic=3655.738,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d1.new_pending == []
+
+
+def test_logic2_setup_then_low_break_sells():
+    """Logic 2 WITH down-leg: touch+red = setup; next red low-break → SELL."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = -1  # sell/down trend required for Logic2 SELL
+    s.state.is_bull = False
+    s.state.prev_magic = 3662.0
+    s.state.prev_high = 3665.0
+    s.state.prev_low = 3663.0
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+    s.state.legs.clear()
+    s.state.last_entry = {1: None, -1: None}
+    s.state.last_arm_px = {1: None, -1: None}
+
+    # Setup bar: touch Magic + red — no arm yet
+    d0 = s.on_closed_bar(
+        bar_ts=1337,
+        open_=3664.0,
+        high=3664.5,
+        low=3661.0,
+        close=3661.5,
+        magic=3662.0,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    assert d0.new_pending == []
+    assert s.state.flat_setup_side == -1
+    assert abs(float(s.state.flat_setup_level) - 3661.0) < 1e-9
+
+    # Trigger: red breaks setup low
+    d1 = s.on_closed_bar(
+        bar_ts=1338,
+        open_=3661.4,
+        high=3661.6,
+        low=3660.2,
+        close=3660.5,
+        magic=3662.0,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    assert any(p.side == -1 and abs(p.level - 3660.2) < 1e-9 for p in d1.new_pending)
+
+
+def test_logic2_1633_setup_1634_low_break_sells():
+    """16:33 touch+red = setup; 16:34 low break → SELL (with down-leg)."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = -1
+    s.state.is_bull = False
+    s.state.prev_magic = 3652.256
+    s.state.prev_high = 3652.13
+    s.state.prev_low = 3650.9
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+    s.state.legs.clear()
+    s.state.last_entry = {1: None, -1: 3659.7}
+    s.state.last_arm_px = {1: None, -1: 3659.7}
+
+    d0 = s.on_closed_bar(
+        bar_ts=1633,
+        open_=3651.58,
+        high=3652.42,
+        low=3650.7,
+        close=3651.24,
+        magic=3652.256,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    assert d0.new_pending == []
+    assert s.state.flat_setup_side == -1
+
+    d1 = s.on_closed_bar(
+        bar_ts=1634,
+        open_=3651.25,
+        high=3651.43,
+        low=3650.54,
+        close=3651.03,
+        magic=3652.256,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    assert any(p.side == -1 and abs(p.level - 3650.54) < 1e-9 for p in d1.new_pending)
+
+
+def test_first_turn_blue_1645_no_buy_established_1651_buys():
+    """16:45 first red→blue: no BUY. 16:51 blue already on + green break → BUY."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = -1
+    s.state.is_bull = False
+    s.state.color_streak = 4
+    s.state.prev_magic = 3651.2
+    s.state.prev_high = 3650.23
+    s.state.prev_low = 3648.84
+    s.state.prev_was_green = False
+    s.state.prev_was_red = True
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3640.0
+    s.state.legs.clear()
+    s.state.last_entry = {1: None, -1: None}
+    s.state.last_arm_px = {1: None, -1: None}
+
+    # 16:44/45-style first turn to blue on green — no BUY
+    d0 = s.on_closed_bar(
+        bar_ts=1644,
+        open_=3649.16,
+        high=3651.5,
+        low=3648.96,
+        close=3651.23,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d0.new_pending == []
+    assert s.state.color_streak == 1
+
+    d1 = s.on_closed_bar(
+        bar_ts=1645,
+        open_=3651.28,
+        high=3652.06,
+        low=3651.26,
+        close=3651.8,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d1.new_pending == []  # streak 2 < 3
+
+    # flick back to red then blue again (like 16:46→16:48)
+    s.on_closed_bar(
+        bar_ts=1646,
+        open_=3651.67,
+        high=3651.97,
+        low=3649.43,
+        close=3649.67,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    s.on_closed_bar(
+        bar_ts=1647,
+        open_=3649.59,
+        high=3650.14,
+        low=3648.81,
+        close=3649.94,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    # 16:48 first turn blue again
+    s.on_closed_bar(
+        bar_ts=1648,
+        open_=3649.93,
+        high=3652.11,
+        low=3649.91,
+        close=3651.92,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert s.state.color_streak == 1
+    # 16:49 red candle but still blue magic color
+    s.on_closed_bar(
+        bar_ts=1649,
+        open_=3651.94,
+        high=3652.28,
+        low=3651.36,
+        close=3651.56,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    # 16:50 green (streak 3) but prev was red → no same-colour high break
+    s.on_closed_bar(
+        bar_ts=1650,
+        open_=3651.6,
+        high=3653.07,
+        low=3651.6,
+        close=3652.6,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    # 16:51 flat, blue already on, green breaks prior green high → BUY
+    d51 = s.on_closed_bar(
+        bar_ts=1651,
+        open_=3652.74,
+        high=3653.28,
+        low=3652.2,
+        close=3653.21,
+        magic=3651.2,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 and abs(p.level - 3653.28) < 1e-9 for p in d51.new_pending)
 
 
 def test_sell_mirror_red_close_below_magic():
-    """Red line + red low-break + close < magic → SELL."""
+    """Red STEP leg + red low-break + close < magic → SELL."""
     s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
-    s.state.leg_dir = 1
+    s.state.leg_dir = -1  # down/red leg (STEP)
     s.state.is_bull = False
+    s.state.color_streak = 5
     s.state.prev_high = 3665.0
     s.state.prev_low = 3662.0
+    s.state.prev_was_red = True
+    s.state.prev_magic = 3661.0
     s.state.day_key = "2026-12-16"
     s.state.day_high = 3690.0
     s.state.day_low = 3640.0
@@ -281,7 +867,9 @@ def test_gap_blocks_near_rearm_allows_stack():
     s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
     s.state.leg_dir = 1
     s.state.is_bull = True
+    s.state.color_streak = 5
     s.state.prev_high = 498.0
+    s.state.prev_was_green = True
     s.state.day_key = "2026-12-16"
     s.state.day_high = 520.0
     s.state.day_low = 480.0
@@ -323,6 +911,7 @@ def test_gap_blocks_near_rearm_allows_stack():
 
     # Better stack (>=3 lower) replaces standing pending
     s.state.prev_high = 496.0
+    s.state.prev_was_green = True
     d3 = s.on_closed_bar(
         bar_ts=1180,
         open_=495.0,
@@ -345,7 +934,9 @@ def test_replay_1042_arm_then_no_market_chase():
     s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
     s.state.leg_dir = 1
     s.state.is_bull = True
+    s.state.color_streak = 5
     s.state.prev_high = 3691.94
+    s.state.prev_was_green = True
     s.state.day_key = "2026-12-16"
     s.state.day_high = 3723.0
     s.state.day_low = 3670.0

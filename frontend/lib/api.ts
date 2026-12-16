@@ -33,6 +33,18 @@ export const api = {
   dayExtremes: () =>
     req<{ day_key: string | null; day_high: number | null; day_low: number | null }>("/live/day"),
   signals: () => req<{ signals: unknown[] }>("/live/signals"),
+  tradeCheck: (bars = 800) =>
+    req<{
+      ok: boolean;
+      bars: number;
+      errors: number;
+      warns: number;
+      issues: unknown[];
+      arms_buy: number;
+      arms_sell: number;
+      exits_buy: number;
+      exits_sell: number;
+    }>(`/live/trade-check?bars=${bars}`),
   events: (limit = 200, kind?: string) =>
     req<{ events: { id: number; ts: number; kind: string; created_at?: string; payload?: Record<string, unknown> }[] }>(
       `/live/events?limit=${limit}${kind ? `&kind=${encodeURIComponent(kind)}` : ""}`

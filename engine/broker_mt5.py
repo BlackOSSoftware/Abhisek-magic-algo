@@ -343,6 +343,40 @@ class BrokerMT5:
             raw=result,
         )
 
+    def modify_position_sl_tp(self, ticket: int, *, sl: float, tp: float) -> OrderResult:
+        """Update SL/TP on an open MT5 position (e.g. after profit_target change)."""
+        if not self.ensure():
+            return OrderResult(ok=False, comment="not connected")
+        mt5 = self._mt5
+        pos_list = mt5.positions_get(ticket=int(ticket))
+        if not pos_list:
+            return OrderResult(ok=False, comment="position not found")
+        p = pos_list[0]
+        digits = self.symbol_cache.digits if self.symbol_cache else 2
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP,
+            "symbol": str(p.symbol),
+            "position": int(ticket),
+            "sl": round(float(sl), digits),
+            "tp": round(float(tp), digits),
+            "magic": int(self.magic),
+        }
+        t0 = time.perf_counter()
+        result = mt5.order_send(request)
+        rtt = (time.perf_counter() - t0) * 1000.0
+        if result is None:
+            return OrderResult(ok=False, comment=str(mt5.last_error()), rtt_ms=rtt)
+        ok = result.retcode == mt5.TRADE_RETCODE_DONE
+        return OrderResult(
+            ok=ok,
+            ticket=int(ticket),
+            price=round(float(tp), digits),
+            retcode=int(result.retcode),
+            comment=str(result.comment or ""),
+            rtt_ms=rtt,
+            raw=result,
+        )
+
     def close_position(self, ticket: int, deviation: int = 30) -> OrderResult:
         if not self.ensure():
             return OrderResult(ok=False, comment="not connected")

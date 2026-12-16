@@ -66,14 +66,15 @@ type ChartMark = {
   text: string;
 };
 
-type TpTrade = {
+type TradeRow = {
   side?: string;
   reason?: string;
   exit_ts?: number | null;
+  entry_ts?: number | null;
 };
 
 /**
- * Chart markers = server ARM flags only (STEP/FLAT + gap already applied in engine).
+ * Chart markers = server ARM + EXIT flags (STEP/FLAT + gap already applied in engine).
  * Do NOT re-filter with close>magic / is_bull — that hid valid FLAT-case arms.
  */
 function strategyArmMarkers(rows: Candle[]): ChartMark[] {
@@ -98,36 +99,101 @@ function strategyArmMarkers(rows: Candle[]): ChartMark[] {
         text: "SELL",
       });
     }
+    // Logic1 exits — same candle feed as BUY/SELL (always visible on chart)
+    if (r.exit_buy) {
+      marks.push({
+        time: asUtc(r.time) as Time,
+        position: "belowBar",
+        color: "#FF9800",
+        shape: "square",
+        text: "EXIT B",
+      });
+    }
+    if (r.exit_sell) {
+      marks.push({
+        time: asUtc(r.time) as Time,
+        position: "aboveBar",
+        color: "#FF9800",
+        shape: "square",
+        text: "EXIT S",
+      });
+    }
   }
   return marks;
 }
 
-/** TP hit tags: B TG (buy target) / S TG (sell target) on exit M1 bar. */
-function targetHitMarkers(trades: TpTrade[]): ChartMark[] {
-  const marks: ChartMark[] = [];
-  for (const t of trades) {
-    if (String(t.reason || "").toUpperCase() !== "TP") continue;
-    const exitTs = Number(t.exit_ts);
-    if (!Number.isFinite(exitTs) || exitTs <= 0) continue;
-    const barTs = Math.floor(exitTs / 60) * 60;
-    const side = String(t.side || "").toUpperCase();
-    if (side === "BUY") {
-      marks.push({
-        time: asUtc(barTs) as Time,
-        position: "aboveBar",
-        color: CANDLE_UP,
-        shape: "circle",
-        text: "B TG",
-      });
-    } else if (side === "SELL") {
-      marks.push({
-        time: asUtc(barTs) as Time,
-        position: "belowBar",
-        color: CANDLE_DOWN,
-        shape: "circle",
-        text: "S TG",
-      });
+/** Snap exit unix-sec to an existing M1 candle time (LWC drops unknown times). */
+function snapExitToCandle(exitTs: number, candleTimes: number[]): number | null {
+  if (!candleTimes.length) return null;
+  const bar = Math.floor(exitTs / 60) * 60;
+  // exact / ±1m first
+  for (const d of [0, -60, 60, -120, 120]) {
+    if (candleTimes.includes(bar + d)) return bar + d;
+  }
+  // nearest candle within 3 minutes
+  let best: number | null = null;
+  let bestDist = 181;
+  // candleTimes sorted ascending — binary-ish scan near bar
+  let lo = 0;
+  let hi = candleTimes.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const t = candleTimes[mid]!;
+    if (t < bar) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  for (const i of [hi, lo, hi - 1, lo + 1]) {
+    if (i < 0 || i >= candleTimes.length) continue;
+    const t = candleTimes[i]!;
+    const dist = Math.abs(t - bar);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = t;
     }
+  }
+  return best;
+}
+
+/**
+ * TP / SL only from closed trades.
+ * EXIT B / EXIT S = OUR strategy signals on candles (never MT5 STEP/SIGNAL history).
+ */
+function tradeExitMarkers(trades: TradeRow[], candleTimes: number[]): ChartMark[] {
+  const marks: ChartMark[] = [];
+  const seen = new Set<string>();
+  for (const t of trades) {
+    const reason = String(t.reason || "").toUpperCase();
+    if (reason !== "TP" && reason !== "SL") continue;
+    const exitTs = Number(t.exit_ts);
+    if (!Number.isFinite(exitTs) || exitTs < 1_000_000_000) continue;
+    const bar = snapExitToCandle(exitTs, candleTimes);
+    if (bar == null) continue;
+    const side = String(t.side || "").toUpperCase();
+    if (side !== "BUY" && side !== "SELL") continue;
+    const key = `${bar}:${side}:${reason}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const isBuy = side === "BUY";
+    const isTp = reason === "TP";
+    marks.push({
+      time: asUtc(bar) as Time,
+      position: isTp
+        ? isBuy
+          ? "aboveBar"
+          : "belowBar"
+        : isBuy
+          ? "belowBar"
+          : "aboveBar",
+      color: isTp ? (isBuy ? CANDLE_UP : CANDLE_DOWN) : "#FFD600",
+      shape: "circle",
+      text: isTp
+        ? isBuy
+          ? "B TG"
+          : "S TG"
+        : isBuy
+          ? "B SL"
+          : "S SL",
+    });
   }
   return marks;
 }
@@ -559,10 +625,11 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       if (!chartReady || !candleRef.current || !chartRef.current) return;
       loading = true;
       try {
+        // 1500 M1 ≈ 25h; TP tags from real TP trades only
         const [res, tradesRes] = await Promise.all([
-          api.chartTail(500, tf),
+          api.chartTail(tf === "M1" ? 1500 : 500, tf),
           tf === "M1"
-            ? api.trades(undefined).catch(() => ({ trades: [] as unknown[] }))
+            ? api.trades().catch(() => ({ trades: [] as unknown[] }))
             : Promise.resolve({ trades: [] as unknown[] }),
         ]);
         if (!alive || !candleRef.current || !chartRef.current) return;
@@ -648,7 +715,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
           chartRef.current.timeScale().fitContent();
           const n = cdata.length;
           chartRef.current.timeScale().setVisibleLogicalRange({
-            from: Math.max(0, n - 80),
+            // ~4h on M1 so afternoon EXIT B/S stay in view (was 80 ≈ 1.3h)
+            from: Math.max(0, n - 250),
             to: n + 2,
           });
         } else if (prevRange) {
@@ -663,9 +731,22 @@ export function TradingChart(_props?: { refreshKey?: number }) {
             // Per-point color: bull=#2962FF blue, bear=#FF5252 red (same as backtest)
             magicRef.current.setData(data);
             setBuySide(lastBuy);
-            const tpMarks = targetHitMarkers((tradesRes.trades || []) as TpTrade[]);
+            const candleTimes = rows.map((r) => Math.floor(Number(r.time)));
+            const exitMarks = tradeExitMarkers(
+              (tradesRes.trades || []) as TradeRow[],
+              candleTimes
+            );
+            // Dedupe EXIT B/S if candle flag + trade both fire same bar
             candleRef.current.setMarkers(
-              mergeChartMarkers(strategyArmMarkers(rows), tpMarks)
+              mergeChartMarkers(strategyArmMarkers(rows), exitMarks).filter(
+                (m, i, arr) =>
+                  !(
+                    (m.text === "EXIT B" || m.text === "EXIT S") &&
+                    arr.findIndex(
+                      (x) => x.time === m.time && x.text === m.text
+                    ) !== i
+                  )
+              )
             );
           } catch (e) {
             console.error("magic/markers failed", e);
@@ -683,7 +764,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
           if (autoScrollRef.current) {
             const n = cdata.length;
             chartRef.current.timeScale().setVisibleLogicalRange({
-              from: Math.max(0, n - 80),
+              from: Math.max(0, n - 250),
               to: n + 2,
             });
           }
@@ -705,7 +786,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       window.clearTimeout(boot);
       window.clearInterval(id);
     };
-  }, [tf, chartReady]); // refreshKey intentionally NOT here — polling updates the chart
+  }, [tf, chartReady, snap.settings?.profit_target]); // refreshKey intentionally NOT here — polling updates the chart
 
   function zoomBy(factor: number) {
     const chart = chartRef.current;

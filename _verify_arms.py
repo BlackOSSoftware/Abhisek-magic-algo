@@ -17,7 +17,7 @@ assert connect_mt5(), "mt5 fail"
 df = fetch_ohlc("XAUUSD", timeframe="M1", bars=500)
 df["time"] = pd.to_datetime(df["time"], utc=True)
 tm = compute_full(df, cci_period=20, atr_multiplier=1.0, atr_period=5)
-buy, sell = strategy_arm_flags(tm)
+buy, sell, *_ = strategy_arm_flags(tm)
 
 opens = tm["open"].to_numpy(dtype=float)
 highs = tm["high"].to_numpy(dtype=float)
