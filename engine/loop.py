@@ -1776,7 +1776,7 @@ class LiveEngine:
                 getattr(self.settings, "session_start", "06:00"),
                 getattr(self.settings, "session_end", "00:30"),
             )
-            buy_arm, sell_arm, exit_buy, exit_sell = strategy_arm_flags(
+            buy_arm, sell_arm, exit_buy, exit_sell, tp_buy, tp_sell = strategy_arm_flags(
                 tm,
                 **sess,
                 buy_enable=bool(getattr(self.settings, "buy_enable", True)),
@@ -1802,6 +1802,8 @@ class LiveEngine:
                         "sell_signal": bool(sell_arm[i]),
                         "exit_buy": bool(exit_buy[i]),
                         "exit_sell": bool(exit_sell[i]),
+                        "tp_buy": bool(tp_buy[i]),
+                        "tp_sell": bool(tp_sell[i]),
                     }
                 )
             # Forming bar: OHLC only, never arm markers
@@ -1820,6 +1822,8 @@ class LiveEngine:
                         "sell_signal": False,
                         "exit_buy": False,
                         "exit_sell": False,
+                        "tp_buy": False,
+                        "tp_sell": False,
                     }
                 )
             return out
@@ -1837,6 +1841,8 @@ class LiveEngine:
                     "sell_signal": False,
                     "exit_buy": False,
                     "exit_sell": False,
+                    "tp_buy": False,
+                    "tp_sell": False,
                 }
                 for _, r in df.iterrows()
             ]

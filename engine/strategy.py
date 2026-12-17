@@ -253,12 +253,22 @@ class LiveStrategy:
         prev_leg = st.leg_dir
         st.leg_dir = update_leg_dir(st.leg_dir, step_up, step_dn)
         leg_just_flipped = st.leg_dir != prev_leg
-        # Reset gap only for a fresh side with NO open leg (don't wipe fill/TP gap ref)
+        # Reset gap only for a fresh side with NO open leg and NO standing pending.
+        # Pending still live ⇒ keep last_arm_px so near re-arms stay gap-blocked
+        # (21:37 BUY → 21:38 STEP UP must not wipe gap → 21:42 near BUY).
         if leg_just_flipped:
-            if st.leg_dir == 1 and not any(leg.side == 1 for leg in st.legs):
+            if (
+                st.leg_dir == 1
+                and not any(leg.side == 1 for leg in st.legs)
+                and st.pending.get(1) is None
+            ):
                 st.last_entry[1] = None
                 st.last_arm_px[1] = None
-            elif st.leg_dir == -1 and not any(leg.side == -1 for leg in st.legs):
+            elif (
+                st.leg_dir == -1
+                and not any(leg.side == -1 for leg in st.legs)
+                and st.pending.get(-1) is None
+            ):
                 st.last_entry[-1] = None
                 st.last_arm_px[-1] = None
 

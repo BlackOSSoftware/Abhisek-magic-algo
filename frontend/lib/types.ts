@@ -117,4 +117,8 @@ export type Candle = {
   exit_buy?: boolean;
   /** Logic1: SELL flattened (STEP UP or BUY arm) */
   exit_sell?: boolean;
+  /** Profit target hit on BUY leg */
+  tp_buy?: boolean;
+  /** Profit target hit on SELL leg */
+  tp_sell?: boolean;
 };

@@ -26,8 +26,12 @@ Gap (after TP / same-side reentry — Magic is NOT part of gap):
   BUY  needs previous - new_level >= reentry_gap
   SELL needs new_level - previous >= reentry_gap
   Step leg-flip clears that side's gap so first post-step green/red can arm
+  — but NOT while a same-side pending/position is still live (keeps gap)
   BUY↔SELL flip (opposite signal / adverse STEP close) resets gap on both
   sides so first entry after side change is not blocked by old refs
+  Chart EXIT (STEP) only when pending/position exists — not after unfilled expire
+  Chart TP hit paints TG (not EXIT) and clears the side — later opposite
+  arm does not need EXIT B/S after a completed target
 """
 
 from __future__ import annotations
@@ -182,20 +186,23 @@ def strategy_arm_flags(
     reentry_gap: float = 3.0,
     pending_expire_bars: int = 1,
     profit_target: float = 5.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Returns (buy_arm, sell_arm, exit_buy, exit_sell).
+    Returns (buy_arm, sell_arm, exit_buy, exit_sell, tp_buy, tp_sell).
     Simulates arm→fill→TP so flat / gap stay consistent with live logic.
     Chart markers = arms that passed rules (Logic2 skips gap).
     exit_buy / exit_sell = Logic1 flatten (adverse STEP or opposite arm).
+    tp_buy / tp_sell = profit-target hit on that bar (chart TG marker).
     """
     n = len(df)
     buy_arm = np.zeros(n, dtype=bool)
     sell_arm = np.zeros(n, dtype=bool)
     exit_buy = np.zeros(n, dtype=bool)
     exit_sell = np.zeros(n, dtype=bool)
+    tp_buy = np.zeros(n, dtype=bool)
+    tp_sell = np.zeros(n, dtype=bool)
     if n == 0 or "magic_trend" not in df.columns:
-        return buy_arm, sell_arm, exit_buy, exit_sell
+        return buy_arm, sell_arm, exit_buy, exit_sell, tp_buy, tp_sell
 
     opens = df["open"].to_numpy(dtype=float)
     highs = df["high"].to_numpy(dtype=float)
@@ -278,6 +285,10 @@ def strategy_arm_flags(
             # Expire missed pending (same as live pending_expire_bars)
             if i - sig_i > expire_after:
                 pend[side] = None
+                # Unfilled miss — keep last_px for gap, drop signal so STEP
+                # does not paint a phantom EXIT with no open trade.
+                if signal_side == side and not in_pos[side]:
+                    signal_side = 0
                 continue
             hit = (h >= level) if side == 1 else (l <= level)
             if not hit:
@@ -288,7 +299,7 @@ def strategy_arm_flags(
             pend[side] = None
             in_pos[side] = True
 
-        # 1b) TP exit → flat again; keep last_px for reentry gap
+        # 1b) TP exit → paint TG, flat again; keep last_px for reentry gap
         if pt > 0:
             for side in (1, -1):
                 if not in_pos[side] or entry_px[side] is None:
@@ -298,22 +309,31 @@ def strategy_arm_flags(
                 if hit_tp:
                     if last_px[side] is None:
                         last_px[side] = ent
+                    if side == 1:
+                        tp_buy[i] = True
+                    else:
+                        tp_sell[i] = True
                     in_pos[side] = False
                     entry_px[side] = None
                     if signal_side == side:
                         signal_side = 0
 
         # 2) Adverse step → cancel that side pending + flatten (Logic 1 STEP)
+        # EXIT only when a real pending/position exists (not stale signal_side).
         if step_up[i]:
-            if in_pos[-1] or pend[-1] is not None or signal_side == -1:
+            if in_pos[-1] or pend[-1] is not None:
                 _mark_exit(-1, i)
+            elif signal_side == -1:
+                signal_side = 0
             pend[-1] = None
             in_pos[-1] = False
             entry_px[-1] = None
             last_px[-1] = None  # entry closed → gap reset on that side
         if step_dn[i]:
-            if in_pos[1] or pend[1] is not None or signal_side == 1:
+            if in_pos[1] or pend[1] is not None:
                 _mark_exit(1, i)
+            elif signal_side == 1:
+                signal_side = 0
             pend[1] = None
             in_pos[1] = False
             entry_px[1] = None
@@ -322,11 +342,13 @@ def strategy_arm_flags(
         prev_leg = leg_dir
         leg_dir = update_leg_dir(leg_dir, bool(step_up[i]), bool(step_dn[i]))
         leg_just_flipped = leg_dir != prev_leg
-        # Don't wipe gap ref while still holding that side (fill→step same bar)
+        # Fresh step may clear gap for first post-step arm — but NEVER while a
+        # same-side pending/position is live (21:37 arm → 21:38 STEP UP was
+        # wiping last_px and allowing a near double BUY at 21:42).
         if leg_just_flipped:
-            if leg_dir == 1 and not in_pos[1]:
+            if leg_dir == 1 and not in_pos[1] and pend[1] is None:
                 last_px[1] = None
-            elif leg_dir == -1 and not in_pos[-1]:
+            elif leg_dir == -1 and not in_pos[-1] and pend[-1] is None:
                 last_px[-1] = None
 
         bull_now = bool(bulls[i])
@@ -439,7 +461,7 @@ def strategy_arm_flags(
         else:
             sell_arm[i] = True
 
-    return buy_arm, sell_arm, exit_buy, exit_sell
+    return buy_arm, sell_arm, exit_buy, exit_sell, tp_buy, tp_sell
 
 
 def parse_session_hhmm(start: str, end: str) -> dict:

@@ -66,15 +66,8 @@ type ChartMark = {
   text: string;
 };
 
-type TradeRow = {
-  side?: string;
-  reason?: string;
-  exit_ts?: number | null;
-  entry_ts?: number | null;
-};
-
 /**
- * Chart markers = server ARM + EXIT flags (STEP/FLAT + gap already applied in engine).
+ * Chart markers = strategy ARM + EXIT + TG (no MT5 orderbook / pending lines).
  * Do NOT re-filter with close>magic / is_bull — that hid valid FLAT-case arms.
  */
 function strategyArmMarkers(rows: Candle[]): ChartMark[] {
@@ -99,7 +92,6 @@ function strategyArmMarkers(rows: Candle[]): ChartMark[] {
         text: "SELL",
       });
     }
-    // Logic1 exits — same candle feed as BUY/SELL (always visible on chart)
     if (r.exit_buy) {
       marks.push({
         time: asUtc(r.time) as Time,
@@ -118,90 +110,27 @@ function strategyArmMarkers(rows: Candle[]): ChartMark[] {
         text: "EXIT S",
       });
     }
-  }
-  return marks;
-}
-
-/** Snap exit unix-sec to an existing M1 candle time (LWC drops unknown times). */
-function snapExitToCandle(exitTs: number, candleTimes: number[]): number | null {
-  if (!candleTimes.length) return null;
-  const bar = Math.floor(exitTs / 60) * 60;
-  // exact / ±1m first
-  for (const d of [0, -60, 60, -120, 120]) {
-    if (candleTimes.includes(bar + d)) return bar + d;
-  }
-  // nearest candle within 3 minutes
-  let best: number | null = null;
-  let bestDist = 181;
-  // candleTimes sorted ascending — binary-ish scan near bar
-  let lo = 0;
-  let hi = candleTimes.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const t = candleTimes[mid]!;
-    if (t < bar) lo = mid + 1;
-    else hi = mid - 1;
-  }
-  for (const i of [hi, lo, hi - 1, lo + 1]) {
-    if (i < 0 || i >= candleTimes.length) continue;
-    const t = candleTimes[i]!;
-    const dist = Math.abs(t - bar);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = t;
+    if (r.tp_buy) {
+      marks.push({
+        time: asUtc(r.time) as Time,
+        position: "aboveBar",
+        color: CANDLE_UP,
+        shape: "circle",
+        text: "B TG",
+      });
+    }
+    if (r.tp_sell) {
+      marks.push({
+        time: asUtc(r.time) as Time,
+        position: "belowBar",
+        color: CANDLE_DOWN,
+        shape: "circle",
+        text: "S TG",
+      });
     }
   }
-  return best;
-}
-
-/**
- * TP / SL only from closed trades.
- * EXIT B / EXIT S = OUR strategy signals on candles (never MT5 STEP/SIGNAL history).
- */
-function tradeExitMarkers(trades: TradeRow[], candleTimes: number[]): ChartMark[] {
-  const marks: ChartMark[] = [];
-  const seen = new Set<string>();
-  for (const t of trades) {
-    const reason = String(t.reason || "").toUpperCase();
-    if (reason !== "TP" && reason !== "SL") continue;
-    const exitTs = Number(t.exit_ts);
-    if (!Number.isFinite(exitTs) || exitTs < 1_000_000_000) continue;
-    const bar = snapExitToCandle(exitTs, candleTimes);
-    if (bar == null) continue;
-    const side = String(t.side || "").toUpperCase();
-    if (side !== "BUY" && side !== "SELL") continue;
-    const key = `${bar}:${side}:${reason}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const isBuy = side === "BUY";
-    const isTp = reason === "TP";
-    marks.push({
-      time: asUtc(bar) as Time,
-      position: isTp
-        ? isBuy
-          ? "aboveBar"
-          : "belowBar"
-        : isBuy
-          ? "belowBar"
-          : "aboveBar",
-      color: isTp ? (isBuy ? CANDLE_UP : CANDLE_DOWN) : "#FFD600",
-      shape: "circle",
-      text: isTp
-        ? isBuy
-          ? "B TG"
-          : "S TG"
-        : isBuy
-          ? "B SL"
-          : "S SL",
-    });
-  }
+  marks.sort((a, b) => Number(a.time) - Number(b.time));
   return marks;
-}
-
-function mergeChartMarkers(...groups: ChartMark[][]): ChartMark[] {
-  const all = groups.flat();
-  all.sort((a, b) => Number(a.time) - Number(b.time));
-  return all;
 }
 
 export function TradingChart(_props?: { refreshKey?: number }) {
@@ -210,10 +139,6 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   const chartRef = useRef<IChartApi | null>(null);
   const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const magicRef = useRef<ISeriesApi<"Line"> | null>(null);
-  const pendingBuyRef = useRef<ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null>(null);
-  const pendingSellRef = useRef<ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null>(null);
-  const gapBuyRef = useRef<ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null>(null);
-  const gapSellRef = useRef<ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null>(null);
   const autoScrollRef = useRef(true);
   const rangeRef = useRef<LogicalRange | null>(null);
   /** After user scales right price axis — keep this window when live price updates */
@@ -246,7 +171,6 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     m?: number | null;
   } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const lineKeyRef = useRef("");
 
   function resizeChart() {
     if (!wrapRef.current || !chartRef.current) return;
@@ -496,96 +420,12 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       chartRef.current = null;
       candleRef.current = null;
       magicRef.current = null;
-      pendingBuyRef.current = null;
-      pendingSellRef.current = null;
-      gapBuyRef.current = null;
-      gapSellRef.current = null;
       priceLockRef.current = null;
       sizeRef.current = null;
       priceScaleDragRef.current = false;
       lastBarRef.current = null;
     };
   }, []);
-
-  // Breakout + gap lines — only when prices actually change (WS spam was breaking scale)
-  useEffect(() => {
-    const series = candleRef.current;
-    if (!chartReady || !series || barCount < 1) return;
-
-    const breakouts =
-      snap.breakout_levels && snap.breakout_levels.length > 0
-        ? snap.breakout_levels
-        : (snap.pending || []).map((p) => ({
-            side: p.side,
-            level: p.level,
-            kind: "armed",
-          }));
-    const gaps = snap.gap_levels || [];
-    const key = JSON.stringify({
-      b: breakouts.map((p) => [p.side, Number(p.level).toFixed(2), p.kind]),
-      g: gaps.map((g) => [g.side, Number(g.level).toFixed(2)]),
-    });
-    if (key === lineKeyRef.current) return;
-    lineKeyRef.current = key;
-
-    const clearLine = (ref: {
-      current: ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null;
-    }) => {
-      if (!ref.current) return;
-      try {
-        series.removePriceLine(ref.current);
-      } catch {
-        /* ignore */
-      }
-      ref.current = null;
-    };
-
-    clearLine(pendingBuyRef);
-    clearLine(pendingSellRef);
-    clearLine(gapBuyRef);
-    clearLine(gapSellRef);
-
-    const addLine = (
-      ref: { current: ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null },
-      price: number,
-      opts: { color: string; lineStyle: number; title: string }
-    ) => {
-      if (!Number.isFinite(price) || price <= 0) return;
-      ref.current = series.createPriceLine({
-        price,
-        color: opts.color,
-        lineWidth: 2,
-        lineStyle: opts.lineStyle,
-        axisLabelVisible: true,
-        title: opts.title,
-      });
-    };
-
-    for (const p of breakouts) {
-      const armed = p.kind === "armed";
-      if (p.side === "BUY") {
-        addLine(pendingBuyRef, p.level, {
-          color: CANDLE_UP,
-          lineStyle: armed ? 0 : 2,
-          title: armed ? "Breakout BUY" : "Watch BUY",
-        });
-      } else if (p.side === "SELL") {
-        addLine(pendingSellRef, p.level, {
-          color: CANDLE_DOWN,
-          lineStyle: armed ? 0 : 2,
-          title: armed ? "Breakout SELL" : "Watch SELL",
-        });
-      }
-    }
-    for (const g of gaps) {
-      if (g.side === "BUY") {
-        addLine(gapBuyRef, g.level, { color: "#16a34a", lineStyle: 2, title: "Gap BUY" });
-      } else if (g.side === "SELL") {
-        addLine(gapSellRef, g.level, { color: "#dc2626", lineStyle: 2, title: "Gap SELL" });
-      }
-    }
-    fitPriceScale();
-  }, [chartReady, barCount, snap.pending, snap.breakout_levels, snap.gap_levels]);
 
   // Live tick → patch forming M1 candle from BID only (MT5 copy_rates OHLC is bid-based).
   // Mid/ask was expanding H/L above real wicks, then the 2s poll snapped them back = flicker.
@@ -625,13 +465,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       if (!chartReady || !candleRef.current || !chartRef.current) return;
       loading = true;
       try {
-        // 1500 M1 ≈ 25h; TP tags from real TP trades only
-        const [res, tradesRes] = await Promise.all([
-          api.chartTail(tf === "M1" ? 1500 : 500, tf),
-          tf === "M1"
-            ? api.trades().catch(() => ({ trades: [] as unknown[] }))
-            : Promise.resolve({ trades: [] as unknown[] }),
-        ]);
+        // 1500 M1 ≈ 25h — strategy signals only (no MT5 trades / orderbook)
+        const res = await api.chartTail(tf === "M1" ? 1500 : 500, tf);
         if (!alive || !candleRef.current || !chartRef.current) return;
 
         // Ascending unique times required by lightweight-charts
@@ -731,23 +566,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
             // Per-point color: bull=#2962FF blue, bear=#FF5252 red (same as backtest)
             magicRef.current.setData(data);
             setBuySide(lastBuy);
-            const candleTimes = rows.map((r) => Math.floor(Number(r.time)));
-            const exitMarks = tradeExitMarkers(
-              (tradesRes.trades || []) as TradeRow[],
-              candleTimes
-            );
-            // Dedupe EXIT B/S if candle flag + trade both fire same bar
-            candleRef.current.setMarkers(
-              mergeChartMarkers(strategyArmMarkers(rows), exitMarks).filter(
-                (m, i, arr) =>
-                  !(
-                    (m.text === "EXIT B" || m.text === "EXIT S") &&
-                    arr.findIndex(
-                      (x) => x.time === m.time && x.text === m.text
-                    ) !== i
-                  )
-              )
-            );
+            candleRef.current.setMarkers(strategyArmMarkers(rows));
           } catch (e) {
             console.error("magic/markers failed", e);
           }
@@ -886,7 +705,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
 
         {barCount === 0 && !loadError && (
           <div className="absolute inset-0 z-[5] flex items-center justify-center pointer-events-none">
-            <Loader size={0.85} label="Loading chart from MT5…" />
+            <Loader size={0.85} label="Loading chart…" />
           </div>
         )}
         {loadError && barCount === 0 && (

@@ -897,6 +897,175 @@ def test_leg_flip_bar_does_not_arm_buy():
     assert not any(p.side == 1 for p in d.new_pending)
 
 
+def test_step_up_while_buy_pending_keeps_gap_blocks_near_second_buy():
+    """21:37/21:42: BUY arm then STEP UP must not wipe gap → near second BUY blocked."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
+    s.state.leg_dir = -1
+    s.state.is_bull = True
+    s.state.color_streak = 5
+    s.state.prev_magic = 3621.0
+    s.state.prev_high = 3624.0
+    s.state.prev_was_green = True
+    s.state.last_arm_px = {1: None, -1: 3638.73}
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3600.0
+
+    # 21:37 — first BUY arm @3626.35
+    d0 = s.on_closed_bar(
+        bar_ts=2137,
+        open_=3625.36,
+        high=3626.35,
+        low=3623.79,
+        close=3625.79,
+        magic=3621.35,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert any(p.side == 1 and abs(p.level - 3626.35) < 1e-9 for p in d0.new_pending)
+    assert abs(float(s.state.last_arm_px[1]) - 3626.35) < 1e-9
+    assert s.state.pending.get(1) is not None
+
+    # 21:38 — STEP UP flips leg to BUY while pending still live → gap must stay
+    d1 = s.on_closed_bar(
+        bar_ts=2138,
+        open_=3625.8,
+        high=3626.21,
+        low=3624.23,
+        close=3625.55,
+        magic=3621.68,
+        step_up=True,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert s.state.leg_dir == 1
+    assert abs(float(s.state.last_arm_px[1]) - 3626.35) < 1e-9
+    assert d1.new_pending == []
+
+    # Pending miss / clear without fill — gap ref still held for reentry
+    s.state.pending[1] = None
+    s.state.color_streak = 5
+    s.state.prev_high = 3624.16
+    s.state.prev_was_green = True
+
+    # 21:42 — near BUY @3625.58 (only 0.77 below) must be gap-blocked
+    d2 = s.on_closed_bar(
+        bar_ts=2142,
+        open_=3624.16,
+        high=3625.58,
+        low=3624.07,
+        close=3625.46,
+        magic=3622.16,
+        step_up=True,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=True,
+    )
+    assert d2.new_pending == []
+    assert abs(float(s.state.last_arm_px[1]) - 3626.35) < 1e-9
+
+
+def test_chart_21xx_no_double_buy_no_phantom_exit():
+    """Regression: 21:37 BUY ok; 21:42 near BUY blocked; 21:49 no EXIT (unfilled)."""
+    import pandas as pd
+    from engine.arm_signals import strategy_arm_flags
+
+    # Seed a prior SELL last_px via a filled short, then the real 21:xx story.
+    # Times are UTC (= IST-5:30). 21:37 IST = 16:07 UTC.
+    rows = [
+        # Warmup blue so color_streak is established before the focus window
+        ("2026-12-16 15:50:00", 3628.0, 3629.0, 3627.5, 3628.5, 3630.0, True),
+        ("2026-12-16 15:51:00", 3628.5, 3629.5, 3628.0, 3629.0, 3630.0, True),
+        ("2026-12-16 15:52:00", 3629.0, 3630.0, 3628.5, 3629.5, 3630.0, True),
+        # Prior SELL arm+fill so side flip can reset into the BUY at 21:37
+        ("2026-12-16 15:53:00", 3629.0, 3629.2, 3620.0, 3621.0, 3631.0, False),  # SELL arm low
+        ("2026-12-16 15:54:00", 3620.5, 3621.0, 3619.0, 3620.0, 3631.0, False),  # fill SELL
+        ("2026-12-16 15:55:00", 3620.0, 3620.5, 3614.0, 3615.0, 3631.0, False),  # TP SELL (-5)
+        # Approach 21:37 IST (16:07 UTC)
+        ("2026-12-16 16:05:00", 3624.0, 3625.0, 3623.0, 3624.5, 3623.0, True),
+        ("2026-12-16 16:06:00", 3624.5, 3625.2, 3624.0, 3624.8, 3622.0, True),
+        ("2026-12-16 16:07:00", 3625.36, 3626.35, 3623.79, 3625.79, 3621.35, True),  # 21:37 BUY
+        ("2026-12-16 16:08:00", 3625.80, 3626.21, 3624.23, 3625.55, 3621.68, True),  # STEP UP
+        ("2026-12-16 16:09:00", 3625.50, 3626.02, 3623.24, 3623.62, 3621.68, True),  # expire
+        ("2026-12-16 16:12:00", 3624.16, 3625.58, 3624.07, 3625.46, 3622.16, True),  # 21:42
+        ("2026-12-16 16:19:00", 3622.61, 3622.73, 3619.80, 3620.56, 3625.61, False),  # 21:49 STEP DN
+    ]
+    df = pd.DataFrame(
+        [
+            {
+                "time": pd.Timestamp(t, tz="UTC"),
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "magic_trend": m,
+                "is_bull": bull,
+            }
+            for t, o, h, l, c, m, bull in rows
+        ]
+    )
+    buy, sell, ex_b, ex_s, _tp_b, _tp_s = strategy_arm_flags(
+        df, reentry_gap=3.0, pending_expire_bars=1, profit_target=5.0
+    )
+    # indices: 8=21:37, 11=21:42, 12=21:49
+    assert bool(buy[8]), "21:37 BUY should arm"
+    assert not bool(buy[11]), "21:42 near BUY must be gap-blocked"
+    assert not bool(ex_b[12]), "21:49 must not paint EXIT after unfilled expire"
+
+
+def test_chart_tp_paints_tg_not_later_exit():
+    """BUY fill → TP paints tp_buy (TG); later SELL must not require EXIT B."""
+    import pandas as pd
+    from engine.arm_signals import strategy_arm_flags
+
+    rows = [
+        ("2026-12-17 03:50:00", 3670.0, 3671.0, 3669.5, 3670.8, 3668.0, True),
+        ("2026-12-17 03:51:00", 3670.8, 3672.0, 3670.5, 3671.8, 3668.0, True),
+        ("2026-12-17 03:52:00", 3671.8, 3673.0, 3671.5, 3672.8, 3668.0, True),
+        ("2026-12-17 03:53:00", 3672.8, 3675.0, 3672.5, 3674.5, 3668.0, True),  # BUY
+        ("2026-12-17 03:54:00", 3674.5, 3675.5, 3674.0, 3675.2, 3668.0, True),  # fill
+        ("2026-12-17 03:55:00", 3679.0, 3680.5, 3678.5, 3680.2, 3670.0, True),  # TP
+        ("2026-12-17 03:56:00", 3680.0, 3680.2, 3678.0, 3678.5, 3679.0, False),
+        ("2026-12-17 03:57:00", 3678.5, 3678.8, 3677.0, 3677.5, 3679.0, False),
+        ("2026-12-17 03:58:00", 3677.5, 3677.8, 3676.0, 3676.5, 3679.0, False),
+        ("2026-12-17 03:59:00", 3676.5, 3676.8, 3674.0, 3674.5, 3679.0, False),  # SELL
+    ]
+    df = pd.DataFrame(
+        [
+            {
+                "time": pd.Timestamp(t, tz="UTC"),
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "magic_trend": m,
+                "is_bull": bull,
+            }
+            for t, o, h, l, c, m, bull in rows
+        ]
+    )
+    buy, sell, ex_b, ex_s, tp_b, tp_s = strategy_arm_flags(
+        df, reentry_gap=3.0, pending_expire_bars=1, profit_target=5.0
+    )
+    assert any(bool(x) for x in buy), "BUY should arm"
+    tp_i = next(i for i, v in enumerate(tp_b) if bool(v))
+    assert bool(tp_b[tp_i]), "TP bar must paint tp_buy (B TG)"
+    assert not bool(tp_s[tp_i])
+    # After TG, later opposite arm is a fresh signal — no EXIT B
+    sell_i = next(i for i, v in enumerate(sell) if bool(v))
+    assert sell_i > tp_i
+    assert not bool(ex_b[sell_i]), "after TG, SELL must not paint EXIT B"
+
+
 def test_gap_blocks_near_rearm_allows_stack():
     """After BUY arm @500, near re-arm blocked; >= gap lower allowed (replace)."""
     s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
