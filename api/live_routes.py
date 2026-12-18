@@ -163,6 +163,21 @@ def put_settings(body: dict[str, Any]) -> dict:
         raise HTTPException(400, "Invalid buy_sl_mode")
     if "sell_sl_mode" in data and str(data["sell_sl_mode"]) not in ("day_extreme", "manual"):
         raise HTTPException(400, "Invalid sell_sl_mode")
+    if "strategy_mode" in data:
+        from engine.arm_signals import STRATEGY_MODES
+
+        mode = str(data.get("strategy_mode") or "").strip().lower()
+        if mode not in STRATEGY_MODES:
+            raise HTTPException(400, f"Invalid strategy_mode (use {', '.join(STRATEGY_MODES)})")
+        data["strategy_mode"] = mode
+    if "timeframe" in data:
+        from shared.config import ALLOWED_TIMEFRAMES
+
+        tf = str(data.get("timeframe") or "M1").upper().strip()
+        if tf not in ALLOWED_TIMEFRAMES:
+            raise HTTPException(400, f"Invalid timeframe (use {', '.join(ALLOWED_TIMEFRAMES)})")
+        data["timeframe"] = tf
+        data["strategy_name"] = f"Trend Magic {tf}"
     for sk in ("buy_sl_manual", "sell_sl_manual"):
         if sk in data and data[sk] is not None:
             try:
@@ -178,6 +193,14 @@ def put_settings(body: dict[str, Any]) -> dict:
         data["buy_enable"] = _as_bool(data.get("buy_enable"), True)
     if "sell_enable" in data:
         data["sell_enable"] = _as_bool(data.get("sell_enable"), True)
+    for bk, default in (
+        ("mode_change_cancel_pending", True),
+        ("mode_change_close_positions", False),
+        ("side_off_cancel_pending", True),
+        ("side_off_close_positions", False),
+    ):
+        if bk in data:
+            data[bk] = _as_bool(data.get(bk), default)
     # Validate both-off against merged result (stored + patch)
     merged_preview = {**load_or_default_settings(), **data}
     buy_on = _as_bool(merged_preview.get("buy_enable", True), True)
@@ -200,6 +223,8 @@ def put_settings(body: dict[str, Any]) -> dict:
             "sell_enable",
             "buy_sl_mode",
             "sell_sl_mode",
+            "timeframe",
+            "strategy_mode",
         )
     )
     if strategy_touch:
@@ -212,7 +237,7 @@ def put_settings(body: dict[str, Any]) -> dict:
     eng = get_engine()
     # Apply immediately (don't wait for engine poll) so BUY/SELL/lot take effect now
     try:
-        eng._apply_settings(data)
+        eng._apply_settings(data, user_change=True)
     except Exception:
         eng.control.set_pending_settings(data)
     else:
@@ -266,34 +291,18 @@ def events(kind: Optional[str] = None, limit: int = 100) -> dict:
 
 
 @router.get("/chart/tail")
-def chart_tail(bars: int = 300, timeframe: str = "M1") -> dict:
+def chart_tail(bars: int = 300, timeframe: Optional[str] = None) -> dict:
     eng = get_engine()
     requested = int(bars)
     bars = max(50, min(requested, 2000))
-    tf = (timeframe or "M1").upper().strip()
-    allowed_tf = {"M1", "M5", "M15", "M30", "H1", "H4", "D1"}
-    if tf not in allowed_tf:
+    from shared.config import ALLOWED_TIMEFRAMES
+
+    # Default = strategy timeframe so chart matches live arms
+    tf = (timeframe or getattr(eng.settings, "timeframe", None) or "M1").upper().strip()
+    if tf not in ALLOWED_TIMEFRAMES:
         raise HTTPException(400, f"Unsupported timeframe {timeframe}")
-    if tf == "M1":
-        candles = eng.chart_tail(bars=bars)
-        return {"timeframe": "M1", "candles": candles, "bars": bars}
-    # Other TFs: broker only (monitor) — strategy still M1
-    if eng.settings.sim_mode or not eng.broker.connected:
-        return {"timeframe": tf, "candles": [], "bars": bars}
     try:
-        df = eng.broker.copy_rates(tf, bars=bars)
-        candles = [
-            {
-                "time": int(r["time"].timestamp())
-                if hasattr(r["time"], "timestamp")
-                else int(r["time"]),
-                "open": float(r["open"]),
-                "high": float(r["high"]),
-                "low": float(r["low"]),
-                "close": float(r["close"]),
-            }
-            for _, r in df.iterrows()
-        ]
+        candles = eng.chart_tail(bars=bars, timeframe=tf)
         return {"timeframe": tf, "candles": candles, "bars": bars}
     except ValueError as exc:
         raise HTTPException(400, str(exc))

@@ -25,8 +25,28 @@ def _parse_hhmm(value: str, default_h: int, default_m: int) -> tuple[int, int]:
         return default_h, default_m
 
 
+ALLOWED_TIMEFRAMES = ("M1", "M5", "M15")
+
+
+def timeframe_seconds(tf: str) -> int:
+    mapping = {
+        "M1": 60,
+        "M5": 300,
+        "M15": 900,
+        "M30": 1800,
+        "H1": 3600,
+        "H4": 14400,
+        "D1": 86400,
+    }
+    return int(mapping.get(str(tf or "M1").upper().strip(), 60))
+
+
 class Settings(BaseModel):
     strategy_name: str = "Trend Magic M1"
+    # Chart + live arms run on this MT5 timeframe (same Magic indicator)
+    timeframe: str = "M1"
+    # classic = Logic1/Logic2 + gap · cross_break = Magic cross candle → next-bar break
+    strategy_mode: str = "classic"
     mt5_path: Optional[str] = None
     symbol: str = "XAUUSD"
     magic: int = 26041501
@@ -36,7 +56,7 @@ class Settings(BaseModel):
     sell_lot: float = 0.01
     reentry_gap: float = 3.0
     profit_target: float = 15.0
-    # Armed stop dies after this many M1 bars if not filled (1 = next bar only)
+    # Armed stop dies after this many strategy-TF bars if not filled (1 = next bar only)
     pending_expire_bars: int = 1
     point_value: float = 100.0
     session_start: str = "06:00"
@@ -69,6 +89,12 @@ class Settings(BaseModel):
     # Algo OFF behaviour
     off_cancel_pending: bool = True
     off_close_positions: bool = False
+    # Strategy mode switched (classic ↔ cross_break)
+    mode_change_cancel_pending: bool = True
+    mode_change_close_positions: bool = False
+    # BUY or SELL side turned OFF — applies to that side's orders only
+    side_off_cancel_pending: bool = True
+    side_off_close_positions: bool = False
     auto_reconnect_mt5: bool = True
     auto_restart_engine: bool = False
     start_on_boot: bool = False
@@ -88,7 +114,11 @@ class Settings(BaseModel):
 def load_settings_from_env() -> Settings:
     sh, sm = _parse_hhmm(os.getenv("SESSION_START", "06:00"), 6, 0)
     eh, em = _parse_hhmm(os.getenv("SESSION_END", "00:30"), 0, 30)
+    tf = (os.getenv("TIMEFRAME", "M1") or "M1").upper().strip()
+    if tf not in ALLOWED_TIMEFRAMES:
+        tf = "M1"
     return Settings(
+        timeframe=tf,
         mt5_path=os.getenv("MT5_PATH") or None,
         symbol=os.getenv("SYMBOL", "XAUUSD"),
         magic=int(os.getenv("MAGIC", "26041501")),

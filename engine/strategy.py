@@ -19,6 +19,8 @@ class PendingOrder:
     broker_ticket: Optional[int] = None
     # True if pending cancelled without fill (adverse STEP only; no opposite-candle miss)
     missed: bool = False
+    # Cross Break: SL fixed by the cross candle (None → settings SL mode)
+    sl: Optional[float] = None
 
 
 @dataclass
@@ -67,12 +69,15 @@ class StrategyState:
     prev_high: float = float("nan")
     prev_low: float = float("nan")
     prev_magic: float = float("nan")
+    prev_close: float = float("nan")
     # Colour of previous closed candle — break only vs same-colour structure
     prev_was_green: bool = False
     prev_was_red: bool = False
     # Logic 2 flat setup (touch bar); trigger on later break of this level
     flat_setup_side: int = 0
     flat_setup_level: Optional[float] = None
+    # Last armed side idea — blocks dual same-side until EXIT/TG
+    signal_side: int = 0
     # Consecutive bars with same Magic color (1 = first turning bar)
     color_streak: int = 0
     magic: float = float("nan")
@@ -116,7 +121,11 @@ class LiveStrategy:
         tp_manual_price: Optional[float] = None,
         pending_expire_bars: int = 1,
         use_broker_pending: bool = True,
+        strategy_mode: str = "classic",
     ):
+        from engine.arm_signals import normalize_strategy_mode
+
+        self.strategy_mode = normalize_strategy_mode(strategy_mode)
         self.reentry_gap = reentry_gap
         self.profit_target = profit_target
         self.lot = lot
@@ -149,6 +158,10 @@ class LiveStrategy:
                     v = bool(v)
             elif k in ("lot", "buy_lot", "sell_lot"):
                 v = float(v)
+            elif k == "strategy_mode":
+                from engine.arm_signals import normalize_strategy_mode
+
+                v = normalize_strategy_mode(v)
             setattr(self, k, v)
         # Keep legacy lot aligned if only one side lot was updated
         if "buy_lot" in kwargs and kwargs["buy_lot"] is not None and "lot" not in kwargs:
@@ -181,6 +194,11 @@ class LiveStrategy:
             return float(entry) + pts
         return float(self.state.day_high)
 
+    def sl_for_pending(self, p: Optional["PendingOrder"], side: int, entry: float) -> float:
+        if p is not None and getattr(p, "sl", None) is not None:
+            return float(p.sl)
+        return self._sl_for(side, entry)
+
     def _tp_for(self, side: int, fill: float) -> float:
         if self.tp_mode == "manual_price" and self.tp_manual_price is not None:
             return float(self.tp_manual_price)
@@ -212,6 +230,22 @@ class LiveStrategy:
         3) update day H/L
         4) arm pendings if session
         """
+        if self.strategy_mode == "cross_break":
+            return self._on_closed_bar_cross(
+                bar_ts=bar_ts,
+                open_=open_,
+                high=high,
+                low=low,
+                close=close,
+                magic=magic,
+                step_up=step_up,
+                step_dn=step_dn,
+                in_session=in_session,
+                day_key=day_key,
+                arms_enabled=arms_enabled,
+                is_bull=is_bull,
+            )
+
         st = self.state
         d = StrategyDecision()
 
@@ -234,6 +268,8 @@ class LiveStrategy:
             # Entry closed by adverse STEP → wipe that side's reentry gap
             st.last_entry[adverse_side] = None
             st.last_arm_px[adverse_side] = None
+            if st.signal_side == adverse_side:
+                st.signal_side = 0
 
         # Update day H/L
         if high > st.day_high:
@@ -291,7 +327,11 @@ class LiveStrategy:
 
         # Legs that STEP already marked closed this bar count as gone for "flat"
         closing = set(d.step_close_sides)
-        is_flat = not any(leg.side not in closing for leg in st.legs)
+        is_flat = (
+            not any(leg.side not in closing for leg in st.legs)
+            and st.pending.get(1) is None
+            and st.pending.get(-1) is None
+        )
 
         # Arm: Logic2 flat-touch, else trend decide_arm; Logic1 opposite-signal exit
         if arms_enabled and in_session and magic == magic:  # finite magic
@@ -300,6 +340,7 @@ class LiveStrategy:
             if not math.isfinite(magic):
                 st.prev_high = float(high)
                 st.prev_low = float(low)
+                st.prev_close = float(close)
                 st.prev_was_green = bool(close > open_)
                 st.prev_was_red = bool(close < open_)
                 st.prev_magic = float(magic) if magic == magic else st.prev_magic
@@ -408,6 +449,8 @@ class LiveStrategy:
                     st.last_arm_px[opp] = None
                     st.last_entry[side] = None
                     st.last_arm_px[side] = None
+                    if st.signal_side == opp:
+                        st.signal_side = 0
 
                 # One trade only: already in BUY → no second BUY (same for SELL)
                 already_same = any(
@@ -416,7 +459,11 @@ class LiveStrategy:
                 if not already_same:
                     level = float(high if side == 1 else low)
                     existing = st.pending.get(side)
-                    better = True
+                    # Open signal idea (expired pending) → no dual same-side arm
+                    if st.signal_side == side and existing is None:
+                        better = False
+                    else:
+                        better = True
                     if existing is not None:
                         better = (
                             level < float(existing.level) - 1e-9
@@ -435,11 +482,107 @@ class LiveStrategy:
                             armed = PendingOrder(side=side, level=level, bar_ts=bar_ts)
                             st.pending[armed.side] = armed
                             st.last_arm_px[side] = level
+                            st.signal_side = int(side)
                             d.new_pending.append(armed)
                             st.signals_today += 1
 
         st.prev_high = float(high)
         st.prev_low = float(low)
+        st.prev_close = float(close)
+        st.prev_was_green = bool(close > open_)
+        st.prev_was_red = bool(close < open_)
+        if magic == magic:
+            st.prev_magic = float(magic)
+        return d
+
+    def _on_closed_bar_cross(
+        self,
+        *,
+        bar_ts: int,
+        open_: float,
+        high: float,
+        low: float,
+        close: float,
+        magic: float,
+        step_up: bool,
+        step_dn: bool,
+        in_session: bool,
+        day_key: str,
+        arms_enabled: bool,
+        is_bull: bool | None,
+    ) -> StrategyDecision:
+        """
+        Cross Break mode: no Logic1/Logic2, no gap, no STEP exit.
+        Stop armed on the cross candle lives for the next candle only;
+        legs exit by their SL / target.
+        """
+        import math
+
+        from engine.arm_signals import cross_break_setup, update_leg_dir
+
+        st = self.state
+        d = StrategyDecision()
+        if st.day_key != day_key:
+            st.reset_day(day_key)
+
+        # Next candle has closed without a fill → stop is no longer valid
+        for side in (1, -1):
+            p = st.pending.get(side)
+            if p is None or int(p.bar_ts) >= int(bar_ts):
+                continue
+            p.missed = True
+            d.expired_pendings.append(p)
+            d.clear_pending_sides.append(side)
+            st.pending[side] = None
+
+        if high > st.day_high:
+            st.day_high = float(high)
+        if low < st.day_low:
+            st.day_low = float(low)
+
+        st.leg_dir = update_leg_dir(st.leg_dir, step_up, step_dn)
+        st.magic = float(magic) if magic == magic else st.magic
+        prev_bull = bool(st.is_bull)
+        had_color = st.prev_magic == st.prev_magic
+        if is_bull is not None:
+            st.is_bull = bool(is_bull)
+        elif step_up:
+            st.is_bull = True
+        elif step_dn:
+            st.is_bull = False
+        if (had_color and st.is_bull != prev_bull) or st.color_streak <= 0:
+            st.color_streak = 1
+        else:
+            st.color_streak = int(st.color_streak) + 1
+        st.flat_setup_side = 0
+        st.flat_setup_level = None
+
+        if arms_enabled and in_session and magic == magic and math.isfinite(magic):
+            side, level, sl = cross_break_setup(
+                open_=float(open_),
+                high=float(high),
+                low=float(low),
+                close=float(close),
+                magic=float(magic),
+                prev_magic=float(st.prev_magic),
+                prev_close=float(st.prev_close),
+                buy_enable=self.buy_enable,
+                sell_enable=self.sell_enable,
+            )
+            already_same = any(leg.side == side for leg in st.legs)
+            if side != 0 and level is not None and sl is not None and not already_same:
+                existing = st.pending.get(side)
+                if existing is not None:
+                    d.replaced_pendings.append(existing)
+                armed = PendingOrder(side=side, level=float(level), bar_ts=bar_ts, sl=float(sl))
+                st.pending[side] = armed
+                st.signal_side = int(side)
+                d.new_pending.append(armed)
+                st.signals_today += 1
+
+        st.prev_high = float(high)
+        st.prev_low = float(low)
+        st.prev_close = float(close)
         st.prev_was_green = bool(close > open_)
         st.prev_was_red = bool(close < open_)
         if magic == magic:
@@ -481,7 +624,7 @@ class LiveStrategy:
                 fill = bid if bid < level else level
 
             prev = st.last_entry[side]
-            gap_ok = prev is None or (
+            gap_ok = self.strategy_mode == "cross_break" or prev is None or (
                 (prev - fill >= self.reentry_gap) if side == 1 else (fill - prev >= self.reentry_gap)
             )
             max_ok = (
@@ -495,7 +638,7 @@ class LiveStrategy:
                 continue
 
             if gap_ok and max_ok and enabled:
-                sl = self._sl_for(side, fill)
+                sl = self.sl_for_pending(p, side, fill)
                 tp = self._tp_for(side, fill)
                 d.fills.append(
                     {

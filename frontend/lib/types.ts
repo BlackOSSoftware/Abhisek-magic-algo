@@ -75,8 +75,14 @@ export type LiveSnapshot = {
   updated_at?: number | null;
 };
 
+export type StrategyMode = "classic" | "cross_break";
+
 export type StrategySettings = {
   strategy_name: string;
+  /** Live Magic + arms timeframe (M1 / M5 / M15 / …) */
+  timeframe: string;
+  /** classic = Logic1/Logic2 + gap · cross_break = Magic cross candle → next-bar break */
+  strategy_mode: StrategyMode;
   symbol: string;
   lot: number;
   buy_lot: number;

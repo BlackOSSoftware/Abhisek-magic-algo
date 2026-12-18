@@ -19,7 +19,7 @@ import { formatIst, formatIstTick } from "@/lib/istTime";
 import type { Candle } from "@/lib/types";
 import { useLiveContext } from "@/lib/LiveContext";
 
-const TFS = ["M1", "M5", "M15", "M30", "H1", "H4", "D1"] as const;
+const TFS = ["M1", "M5", "M15"] as const;
 
 /** Same colors as backtest chart (`trend_magic_mtf._line`). */
 const MAGIC_BULL = "#2962FF";
@@ -147,7 +147,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   const sizeRef = useRef<{ w: number; h: number } | null>(null);
   /** Pointer started on right price scale — only then lock price on release */
   const priceScaleDragRef = useRef(false);
-  /** Forming M1 bar — patched from live bid (MT5 rates are bid OHLC) */
+  /** Forming bar — patched from live bid (MT5 rates are bid OHLC) */
   const lastBarRef = useRef<{
     time: number;
     open: number;
@@ -158,7 +158,15 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   } | null>(null);
   /** True while crosshair is on a bar — freeze OHLC readout from tick overwrites */
   const ohlcHoverRef = useRef(false);
-  const [tf, setTf] = useState<(typeof TFS)[number]>("M1");
+  const strategyTf = String(
+    (snap.settings as { timeframe?: string } | undefined)?.timeframe || "M1"
+  )
+    .toUpperCase()
+    .trim();
+  const strategyTfSafe = (TFS as readonly string[]).includes(strategyTf)
+    ? (strategyTf as (typeof TFS)[number])
+    : "M1";
+  const [tf, setTf] = useState<(typeof TFS)[number]>(strategyTfSafe);
   const [autoScroll, setAutoScroll] = useState(true);
   const [barCount, setBarCount] = useState(0);
   const [buySide, setBuySide] = useState(true);
@@ -220,8 +228,11 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       if (!chart || !series) return;
       try {
         const h = Math.max(1, chart.paneSize().height);
-        const top = series.coordinateToPrice(0);
-        const bottom = series.coordinateToPrice(h - 1);
+        // Autoscale re-adds scale margins around the locked range — read the
+        // inner (margin-free) window so repeated locks don't keep widening it
+        const margins = series.priceScale().options().scaleMargins;
+        const top = series.coordinateToPrice(h * (margins?.top ?? 0));
+        const bottom = series.coordinateToPrice(h * (1 - (margins?.bottom ?? 0)) - 1);
         if (top == null || bottom == null) return;
         const min = Math.min(Number(top), Number(bottom));
         const max = Math.max(Number(top), Number(bottom));
@@ -427,10 +438,15 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     };
   }, []);
 
-  // Live tick → patch forming M1 candle from BID only (MT5 copy_rates OHLC is bid-based).
+  // Follow strategy timeframe when settings change (Strategy page Save)
+  useEffect(() => {
+    setTf(strategyTfSafe);
+  }, [strategyTfSafe]);
+
+  // Live tick → patch forming candle from BID only (MT5 copy_rates OHLC is bid-based).
   // Mid/ask was expanding H/L above real wicks, then the 2s poll snapped them back = flicker.
   useEffect(() => {
-    if (!chartReady || tf !== "M1" || !candleRef.current) return;
+    if (!chartReady || !candleRef.current) return;
     const bid = snap.bid;
     const px = bid != null ? Number(bid) : NaN;
     if (!Number.isFinite(px)) return;
@@ -465,8 +481,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       if (!chartReady || !candleRef.current || !chartRef.current) return;
       loading = true;
       try {
-        // 1500 M1 ≈ 25h — strategy signals only (no MT5 trades / orderbook)
-        const res = await api.chartTail(tf === "M1" ? 1500 : 500, tf);
+        // Strategy TF gets more history; Magic+arms come from server for every TF
+        const res = await api.chartTail(tf === "M1" ? 1500 : 800, tf);
         if (!alive || !candleRef.current || !chartRef.current) return;
 
         // Ascending unique times required by lightweight-charts
@@ -501,12 +517,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
           let low = Number(r.low);
           let close = Number(r.close);
           // Forming bar only: merge local bid extremes so poll cannot shrink wicks
-          if (
-            idx === rows.length - 1 &&
-            tf === "M1" &&
-            prevLocal &&
-            prevLocal.time === t
-          ) {
+          if (idx === rows.length - 1 && prevLocal && prevLocal.time === t) {
             high = Math.max(high, prevLocal.high);
             low = Math.min(low, prevLocal.low);
             // Prefer fresher live close if still on same minute
@@ -560,7 +571,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
           chartRef.current.timeScale().fitContent();
         }
 
-        if (tf === "M1" && magicRef.current) {
+        if (magicRef.current) {
           try {
             const { data, lastBuy } = magicLineFromRows(rows);
             // Per-point color: bull=#2962FF blue, bear=#FF5252 red (same as backtest)
@@ -570,9 +581,6 @@ export function TradingChart(_props?: { refreshKey?: number }) {
           } catch (e) {
             console.error("magic/markers failed", e);
           }
-        } else if (magicRef.current) {
-          magicRef.current.setData([]);
-          candleRef.current.setMarkers([]);
         }
 
         // Second frame: size can settle after flex layout — redraw + keep lock
@@ -597,9 +605,9 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     }
 
     // Wait one frame so chart refs exist after mount / Strict Mode remount
-    // M1 history poll 2s (ticks already patch forming bar via WS)
     const boot = window.setTimeout(load, 50);
-    const id = window.setInterval(load, tf === "M1" ? 2000 : 15000);
+    const pollMs = tf === "M1" ? 2000 : tf === "M5" ? 5000 : 10000;
+    const id = window.setInterval(load, pollMs);
     return () => {
       alive = false;
       window.clearTimeout(boot);
@@ -616,7 +624,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     const mid = (range.from + range.to) / 2;
     const half = ((range.to - range.from) / 2) * factor;
     ts.setVisibleLogicalRange({ from: mid - half, to: mid + half });
-    capturePriceLock();
+    // Time zoom only — price auto-fits the visible bars (or keeps a manual axis lock)
+    fitPriceScale();
     autoScrollRef.current = false;
     setAutoScroll(false);
   }
@@ -629,23 +638,30 @@ export function TradingChart(_props?: { refreshKey?: number }) {
             <button
               key={t}
               onClick={() => setTf(t)}
-              className={`px-2 py-1 rounded shrink-0 ${tf === t ? "bg-accent/20 text-accent" : "text-muted"}`}
+              className={`px-2 py-1 rounded shrink-0 ${
+                tf === t ? "bg-accent/20 text-accent" : "text-muted"
+              }`}
+              title={t === strategyTfSafe ? "Strategy TF" : undefined}
             >
               {t}
+              {t === strategyTfSafe ? " ★" : ""}
             </button>
           ))}
         </div>
-        {tf === "M1" ? (
-          <span
-            className={`px-2 py-0.5 rounded font-medium ${
-              buySide ? "bg-up/15 text-up" : "bg-down/15 text-down"
-            }`}
-          >
-            Magic: {buySide ? "bull / BUY" : "bear / SELL"}
+        <span
+          className={`px-2 py-0.5 rounded font-medium ${
+            buySide ? "bg-up/15 text-up" : "bg-down/15 text-down"
+          }`}
+        >
+          Magic {tf}: {buySide ? "bull / BUY" : "bear / SELL"}
+        </span>
+        {tf === strategyTfSafe ? (
+          <span className="px-2 py-0.5 rounded bg-accent/15 text-accent font-medium">
+            Live TF
           </span>
         ) : (
           <span className="px-2 py-0.5 rounded text-muted bg-black/5 dark:bg-white/5">
-            Monitor {tf} (no Magic)
+            View only · live={strategyTfSafe}
           </span>
         )}
         <span className="px-2 py-0.5 rounded bg-black/5 dark:bg-white/5 text-muted">

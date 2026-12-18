@@ -20,10 +20,29 @@ import {
 import { Loader } from "@/components/Loader";
 import { api } from "@/lib/api";
 import { useLiveContext } from "@/lib/LiveContext";
-import type { StrategySettings } from "@/lib/types";
+import type { StrategyMode, StrategySettings } from "@/lib/types";
+
+const TIMEFRAMES = ["M1", "M5", "M15"] as const;
+
+const MODES: { value: StrategyMode; label: string }[] = [
+  { value: "classic", label: "Classic (Logic 1 + Logic 2 + Gap)" },
+  { value: "cross_break", label: "Cross Break (cross candle → next bar break)" },
+];
+
+// Owned by the System page — Strategy save must not overwrite them with a stale copy
+const SYSTEM_KEYS = new Set([
+  "off_cancel_pending",
+  "off_close_positions",
+  "mode_change_cancel_pending",
+  "mode_change_close_positions",
+  "side_off_cancel_pending",
+  "side_off_close_positions",
+]);
 
 const defaults: StrategySettings = {
   strategy_name: "Trend Magic M1",
+  timeframe: "M1",
+  strategy_mode: "classic",
   symbol: "XAUUSD",
   lot: 0.01,
   buy_lot: 0.01,
@@ -62,9 +81,16 @@ function asBool(v: unknown, fallback = true): boolean {
 
 function normalizeSettings(raw: Partial<StrategySettings> | Record<string, unknown>): StrategySettings {
   const lot = Number(raw.lot ?? 0.01) || 0.01;
+  const tfRaw = String(raw.timeframe ?? defaults.timeframe ?? "M1").toUpperCase().trim();
+  const timeframe = (TIMEFRAMES as readonly string[]).includes(tfRaw) ? tfRaw : "M1";
+  const strategy_mode: StrategyMode =
+    String(raw.strategy_mode ?? "").toLowerCase() === "cross_break" ? "cross_break" : "classic";
   return {
     ...defaults,
     ...(raw as StrategySettings),
+    timeframe,
+    strategy_mode,
+    strategy_name: String(raw.strategy_name || `Trend Magic ${timeframe}`),
     lot,
     buy_lot: Number(raw.buy_lot ?? lot) || lot,
     sell_lot: Number(raw.sell_lot ?? lot) || lot,
@@ -170,6 +196,7 @@ export default function StrategyPage() {
   const liveDayHigh = snap.day_high ?? fallbackHigh;
   const liveDayLow = snap.day_low ?? fallbackLow;
   const liveDayKey = snap.day_key ?? fallbackDay;
+  const isCross = form.strategy_mode === "cross_break";
 
   function set<K extends keyof StrategySettings>(key: K, value: StrategySettings[K]) {
     setForm((f) => ({ ...f, [key]: value }));
@@ -178,15 +205,20 @@ export default function StrategyPage() {
   async function save() {
     const buyLot = Number(form.buy_lot ?? form.lot);
     const sellLot = Number(form.sell_lot ?? form.lot);
-    if (buyLot <= 0 || sellLot <= 0 || form.reentry_gap <= 0 || form.profit_target <= 0) {
+    if (
+      buyLot <= 0 ||
+      sellLot <= 0 ||
+      (!isCross && form.reentry_gap <= 0) ||
+      form.profit_target <= 0
+    ) {
       setToast("Invalid volume / gap / target");
       return;
     }
-    if (form.buy_sl_mode === "manual" && !(Number(form.buy_sl_manual) > 0)) {
+    if (!isCross && form.buy_sl_mode === "manual" && !(Number(form.buy_sl_manual) > 0)) {
       setToast("BUY SL points required");
       return;
     }
-    if (form.sell_sl_mode === "manual" && !(Number(form.sell_sl_manual) > 0)) {
+    if (!isCross && form.sell_sl_mode === "manual" && !(Number(form.sell_sl_manual) > 0)) {
       setToast("SELL SL points required");
       return;
     }
@@ -198,8 +230,11 @@ export default function StrategyPage() {
       if (!confirm("Algo is Running. Save settings and reload engine config?")) return;
     }
     try {
+      const strategyFields = Object.fromEntries(
+        Object.entries(form).filter(([k]) => !SYSTEM_KEYS.has(k))
+      ) as StrategySettings;
       const payload = {
-        ...form,
+        ...strategyFields,
         buy_enable: asBool(form.buy_enable, true),
         sell_enable: asBool(form.sell_enable, true),
         buy_lot: buyLot,
@@ -275,6 +310,47 @@ export default function StrategyPage() {
               value={form.symbol}
               onChange={(sym) => set("symbol", sym)}
             />
+          </Field>
+          <Field label="Chart / Magic timeframe">
+            <p className="text-xs text-muted mb-2 flex items-center gap-1.5">
+              <Info size={12} />
+              Same Trend Magic runs on this TF — signals + chart both use it.
+            </p>
+            <select
+              className={inputCls}
+              value={form.timeframe || "M1"}
+              onChange={(e) => {
+                const tf = e.target.value;
+                set("timeframe", tf);
+                set("strategy_name", `Trend Magic ${tf}`);
+              }}
+            >
+              {TIMEFRAMES.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Strategy mode">
+            <select
+              className={inputCls}
+              value={form.strategy_mode}
+              onChange={(e) => set("strategy_mode", e.target.value as StrategyMode)}
+            >
+              {MODES.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+            {isCross && (
+              <p className="text-xs text-muted mt-2 leading-relaxed">
+                Candle crosses Magic and closes above → next candle breaks its high = BUY (SL = cross
+                candle low). Closes below → next candle breaks its low = SELL (SL = cross candle high).
+                Target same as below · no gap · no Logic 1 / Logic 2.
+              </p>
+            )}
           </Field>
         </Card>
 
@@ -382,9 +458,14 @@ export default function StrategyPage() {
         <Card icon={Shield} title="Stop Loss">
           <p className="text-xs text-muted mb-3 flex items-center gap-1.5">
             <Info size={12} />
-            Manual mode uses POINTS from entry (BUY = Entry − pts · SELL = Entry + pts)
+            {isCross
+              ? "Cross Break mode: SL = cross candle low (BUY) / high (SELL) — settings below not used"
+              : "Manual mode uses POINTS from entry (BUY = Entry − pts · SELL = Entry + pts)"}
           </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <fieldset
+            disabled={isCross}
+            className={clsx("grid grid-cols-1 sm:grid-cols-2 gap-3", isCross && "opacity-50")}
+          >
             <Field label="BUY Stop Loss">
               <select
                 className={inputCls}
@@ -445,7 +526,7 @@ export default function StrategyPage() {
                 dayKey={liveDayKey}
               />
             )}
-          </div>
+          </fieldset>
         </Card>
 
         {/* Take Profit */}
@@ -468,10 +549,11 @@ export default function StrategyPage() {
 
         {/* Re-entry */}
         <Card icon={Layers} title="Re-entry & Stacking">
-          <Field label="Re-entry Gap">
+          <Field label={isCross ? "Re-entry Gap (off in Cross Break mode)" : "Re-entry Gap"}>
             <input
               type="number"
-              className={inputCls}
+              className={clsx(inputCls, isCross && "opacity-50 cursor-not-allowed")}
+              disabled={isCross}
               value={form.reentry_gap}
               onChange={(e) => set("reentry_gap", Number(e.target.value))}
             />

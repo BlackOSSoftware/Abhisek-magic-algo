@@ -12,12 +12,14 @@ import {
   ListOrdered,
   Moon,
   Power,
+  Repeat,
   Save,
   ScrollText,
   Server,
   Settings,
   ShieldAlert,
   Sun,
+  ToggleLeft,
   Trash2,
   UserRound,
   Wifi,
@@ -32,6 +34,10 @@ export default function SystemPage() {
   const { snap, setToast } = useLiveContext();
   const [offCancelPending, setOffCancelPending] = useState(true);
   const [offClosePositions, setOffClosePositions] = useState(false);
+  const [modeCancelPending, setModeCancelPending] = useState(true);
+  const [modeClosePositions, setModeClosePositions] = useState(false);
+  const [sideOffCancelPending, setSideOffCancelPending] = useState(true);
+  const [sideOffClosePositions, setSideOffClosePositions] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [logsOpen, setLogsOpen] = useState(false);
   const [clearingDb, setClearingDb] = useState(false);
@@ -42,6 +48,10 @@ export default function SystemPage() {
     api.settings().then((s) => {
       setOffCancelPending(Boolean(s.off_cancel_pending ?? true));
       setOffClosePositions(Boolean(s.off_close_positions ?? false));
+      setModeCancelPending(Boolean(s.mode_change_cancel_pending ?? true));
+      setModeClosePositions(Boolean(s.mode_change_close_positions ?? false));
+      setSideOffCancelPending(Boolean(s.side_off_cancel_pending ?? true));
+      setSideOffClosePositions(Boolean(s.side_off_close_positions ?? false));
     });
   }, []);
 
@@ -56,6 +66,10 @@ export default function SystemPage() {
       await api.saveSettings({
         off_cancel_pending: offCancelPending,
         off_close_positions: offClosePositions,
+        mode_change_cancel_pending: modeCancelPending,
+        mode_change_close_positions: modeClosePositions,
+        side_off_cancel_pending: sideOffCancelPending,
+        side_off_close_positions: sideOffClosePositions,
       });
       setToast("Configuration Saved");
     } catch (e) {
@@ -97,7 +111,9 @@ export default function SystemPage() {
           </span>
           <div>
             <h1 className="text-lg font-semibold leading-tight">System Settings</h1>
-            <p className="text-sm text-muted">Algo OFF behaviour · Connection · Appearance</p>
+            <p className="text-sm text-muted">
+              Algo OFF · Mode change · Side OFF behaviour · Connection · Appearance
+            </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -208,6 +224,44 @@ export default function SystemPage() {
           </div>
         </section>
 
+        <section className="bg-panel border border-border rounded-lg p-4 flex flex-col gap-4">
+          <SectionTitle icon={Repeat} title="Strategy Mode Change" />
+          <p className="text-xs text-muted -mt-2">
+            When Strategy mode is switched (Classic ↔ Cross Break) and saved.
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <KeepOrRemove
+              kind="pending"
+              remove={modeCancelPending}
+              setRemove={setModeCancelPending}
+            />
+            <KeepOrRemove
+              kind="positions"
+              remove={modeClosePositions}
+              setRemove={setModeClosePositions}
+            />
+          </div>
+        </section>
+
+        <section className="bg-panel border border-border rounded-lg p-4 flex flex-col gap-4">
+          <SectionTitle icon={ToggleLeft} title="BUY / SELL Side OFF" />
+          <p className="text-xs text-muted -mt-2">
+            When a side is turned off in Strategy (e.g. BUY only → SELL orders).
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <KeepOrRemove
+              kind="pending"
+              remove={sideOffCancelPending}
+              setRemove={setSideOffCancelPending}
+            />
+            <KeepOrRemove
+              kind="positions"
+              remove={sideOffClosePositions}
+              setRemove={setSideOffClosePositions}
+            />
+          </div>
+        </section>
+
         <section className="bg-panel border border-border rounded-lg p-4">
           <SectionTitle icon={Sun} title="Appearance" />
           <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -303,6 +357,40 @@ function StatusTile({
         <div className="text-sm font-semibold tabular truncate">{value}</div>
       </div>
     </div>
+  );
+}
+
+function KeepOrRemove({
+  kind,
+  remove,
+  setRemove,
+}: {
+  kind: "pending" | "positions";
+  remove: boolean;
+  setRemove: (v: boolean) => void;
+}) {
+  const pending = kind === "pending";
+  return (
+    <OptionGroup
+      icon={pending ? ListOrdered : Layers}
+      title={pending ? "Pending Orders" : "Open Positions"}
+      options={[
+        {
+          key: "remove",
+          label: pending ? "Cancel Pending" : "Close Positions",
+          icon: pending ? Ban : CircleOff,
+          active: remove,
+          onSelect: () => setRemove(true),
+        },
+        {
+          key: "keep",
+          label: pending ? "Keep Pending Active" : "Keep Positions Active",
+          icon: CheckCircle2,
+          active: !remove,
+          onSelect: () => setRemove(false),
+        },
+      ]}
+    />
   );
 }
 

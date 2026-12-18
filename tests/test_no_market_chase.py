@@ -642,6 +642,147 @@ def test_logic2_setup_then_low_break_sells():
     assert any(p.side == -1 and abs(p.level - 3660.2) < 1e-9 for p in d1.new_pending)
 
 
+def test_logic2_sell_setup_requires_close_below_magic():
+    """M15 18:15-style: red + Magic touch but close above Magic → no SELL setup."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
+    s.state.leg_dir = -1
+    s.state.is_bull = False
+    s.state.prev_magic = 3659.01
+    s.state.prev_high = 3662.1
+    s.state.prev_low = 3655.58
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3600.0
+    s.state.legs.clear()
+    s.state.last_entry = {1: None, -1: None}
+    s.state.last_arm_px = {1: None, -1: None}
+    d = s.on_closed_bar(
+        bar_ts=1815,
+        open_=3659.67,
+        high=3662.47,
+        low=3658.14,
+        close=3659.49,  # above Magic 3659.01
+        magic=3659.01,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    assert d.new_pending == []
+    assert s.state.flat_setup_side == 0
+
+
+def test_no_dual_sell_while_prior_sell_signal_open():
+    """M15 17:30 SELL still open idea → 18:30 must not dual-arm same side."""
+    s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
+    s.state.leg_dir = -1
+    s.state.is_bull = False
+    s.state.prev_magic = 3659.01
+    s.state.prev_high = 3660.1
+    s.state.prev_low = 3658.14
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3600.0
+    s.state.legs.clear()
+    s.state.signal_side = -1  # 17:30 SELL idea still open (expired unfilled)
+    s.state.last_entry = {1: None, -1: 3653.40}
+    s.state.last_arm_px = {1: None, -1: 3653.40}
+    s.state.flat_setup_side = -1
+    s.state.flat_setup_level = 3658.14
+    d = s.on_closed_bar(
+        bar_ts=1830,
+        open_=3659.50,
+        high=3660.10,
+        low=3634.85,
+        close=3641.73,
+        magic=3659.01,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    assert d.new_pending == [], "dual SELL while 17:30 signal open must be blocked"
+
+
+def test_logic2_setup_break_on_green_arms_not_later_stale_bar():
+    """M15 17:15/17:30/17:45: setup broken on 17:30 must arm there, not false 17:45.
+
+    17:15 red touch → setup low. 17:30 green pierces that low → SELL @ 17:30.
+    17:45 must not re-arm off the stale setup (it never broke 17:30 low).
+    """
+    s = LiveStrategy(reentry_gap=3.0, profit_target=15.0, use_broker_pending=True)
+    s.state.leg_dir = -1
+    s.state.is_bull = False
+    s.state.prev_magic = 3659.01
+    s.state.prev_high = 3661.44
+    s.state.prev_low = 3655.4
+    s.state.day_key = "2026-12-16"
+    s.state.day_high = 3700.0
+    s.state.day_low = 3600.0
+    s.state.legs.clear()
+    s.state.last_entry = {1: None, -1: None}
+    s.state.last_arm_px = {1: None, -1: None}
+
+    # 17:15 setup
+    d0 = s.on_closed_bar(
+        bar_ts=1715,
+        open_=3661.37,
+        high=3661.44,
+        low=3655.71,
+        close=3656.74,
+        magic=3659.01,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    assert d0.new_pending == []
+    assert s.state.flat_setup_side == -1
+    assert abs(float(s.state.flat_setup_level) - 3655.71) < 1e-9
+
+    # 17:30 green but pierces setup low → SELL here
+    d1 = s.on_closed_bar(
+        bar_ts=1730,
+        open_=3656.76,
+        high=3660.91,
+        low=3653.40,
+        close=3660.04,
+        magic=3659.01,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    assert any(p.side == -1 and abs(p.level - 3653.40) < 1e-9 for p in d1.new_pending)
+    assert s.state.flat_setup_side == 0
+
+    # expire / flat idea still has last_arm; 17:45 red does not break 17:30 low
+    s.state.pending[-1] = None
+    d2 = s.on_closed_bar(
+        bar_ts=1745,
+        open_=3660.19,
+        high=3660.19,
+        low=3654.15,
+        close=3658.16,
+        magic=3659.01,
+        step_up=False,
+        step_dn=False,
+        in_session=True,
+        day_key="2026-12-16",
+        arms_enabled=True,
+        is_bull=False,
+    )
+    assert d2.new_pending == [], "17:45 must not false-SELL off stale Logic2 setup"
+
+
 def test_logic2_1633_setup_1634_low_break_sells():
     """16:33 touch+red = setup; 16:34 low break → SELL (with down-leg)."""
     s = LiveStrategy(reentry_gap=3.0, profit_target=5.0, use_broker_pending=True)
@@ -1022,6 +1163,94 @@ def test_chart_21xx_no_double_buy_no_phantom_exit():
     assert not bool(ex_b[12]), "21:49 must not paint EXIT after unfilled expire"
 
 
+def test_chart_opposite_exit_after_expire_then_adverse_step():
+    """BUY arm → expire → adverse STEP DN (no EXIT) → later SELL still EXIT B."""
+    import pandas as pd
+    from engine.arm_signals import strategy_arm_flags
+
+    rows = [
+        # warmup greens with flat/lower highs so no early BUY arm
+        ("2026-12-17 01:00:00", 3670.0, 3671.0, 3669.5, 3670.8, 3668.0, True),
+        ("2026-12-17 01:01:00", 3670.8, 3671.0, 3670.5, 3670.9, 3668.0, True),
+        ("2026-12-17 01:02:00", 3670.9, 3671.0, 3670.6, 3670.95, 3668.0, True),
+        # BUY arm @ high 3675 — later highs stay < 3675 so never fills
+        ("2026-12-17 01:03:00", 3670.95, 3675.0, 3670.9, 3674.5, 3668.0, True),
+        ("2026-12-17 01:04:00", 3674.0, 3674.2, 3673.0, 3673.5, 3668.0, True),  # miss
+        # expire + STEP DN (magic drops), no position → no EXIT paint
+        ("2026-12-17 01:05:00", 3673.0, 3673.2, 3665.0, 3666.0, 3666.0, False),
+        ("2026-12-17 01:06:00", 3666.0, 3666.5, 3664.0, 3665.0, 3666.0, False),
+        ("2026-12-17 01:07:00", 3665.0, 3665.5, 3663.0, 3664.0, 3666.0, False),
+        # SELL opposite — must EXIT B
+        ("2026-12-17 01:08:00", 3664.0, 3664.5, 3660.0, 3661.0, 3666.0, False),
+    ]
+    df = pd.DataFrame(
+        [
+            {
+                "time": pd.Timestamp(t, tz="UTC"),
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "magic_trend": m,
+                "is_bull": bull,
+            }
+            for t, o, h, l, c, m, bull in rows
+        ]
+    )
+    buy, sell, ex_b, ex_s, _tp_b, _tp_s = strategy_arm_flags(
+        df, reentry_gap=3.0, pending_expire_bars=1, profit_target=5.0
+    )
+    assert any(bool(x) for x in buy)
+    # STEP bar must not phantom-EXIT
+    assert not bool(ex_b[5]), "adverse STEP after expire must not phantom EXIT B"
+    sell_i = next(i for i, v in enumerate(sell) if bool(v))
+    assert bool(ex_b[sell_i]), "SELL after expire+STEP must paint EXIT B"
+
+
+def test_chart_opposite_exit_after_pending_expire():
+    """SELL arm → pending expires unfilled → later BUY still paints EXIT S."""
+    import pandas as pd
+    from engine.arm_signals import strategy_arm_flags
+
+    rows = [
+        ("2026-12-17 05:00:00", 3680.0, 3680.5, 3679.0, 3679.2, 3681.0, False),
+        ("2026-12-17 05:01:00", 3679.2, 3679.5, 3678.0, 3678.2, 3681.0, False),
+        ("2026-12-17 05:02:00", 3678.2, 3678.5, 3677.0, 3677.2, 3681.0, False),
+        # SELL arm (red + low break + close < magic)
+        ("2026-12-17 05:03:00", 3677.2, 3677.5, 3675.0, 3675.5, 3681.0, False),
+        # miss fill (low stays above level) then expire (pending_expire_bars=1)
+        ("2026-12-17 05:04:00", 3675.6, 3678.0, 3675.5, 3677.5, 3681.0, False),
+        ("2026-12-17 05:05:00", 3677.5, 3679.0, 3677.0, 3678.5, 3681.0, False),
+        # flip bull, establish streak
+        ("2026-12-17 05:06:00", 3678.5, 3680.0, 3678.0, 3679.5, 3677.0, True),
+        ("2026-12-17 05:07:00", 3679.5, 3681.0, 3679.0, 3680.5, 3677.0, True),
+        ("2026-12-17 05:08:00", 3680.5, 3682.0, 3680.0, 3681.5, 3677.0, True),
+        # BUY opposite — must EXIT S for prior SELL signal
+        ("2026-12-17 05:09:00", 3681.5, 3683.0, 3681.0, 3682.5, 3677.0, True),
+    ]
+    df = pd.DataFrame(
+        [
+            {
+                "time": pd.Timestamp(t, tz="UTC"),
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "magic_trend": m,
+                "is_bull": bull,
+            }
+            for t, o, h, l, c, m, bull in rows
+        ]
+    )
+    buy, sell, ex_b, ex_s, _tp_b, _tp_s = strategy_arm_flags(
+        df, reentry_gap=3.0, pending_expire_bars=1, profit_target=5.0
+    )
+    assert any(bool(x) for x in sell), "SELL should arm"
+    buy_i = next(i for i, v in enumerate(buy) if bool(v))
+    assert bool(ex_s[buy_i]), "BUY after expired SELL pending must paint EXIT S"
+    assert not bool(ex_b[buy_i])
+
+
 def test_chart_tp_paints_tg_not_later_exit():
     """BUY fill → TP paints tp_buy (TG); later SELL must not require EXIT B."""
     import pandas as pd
@@ -1033,8 +1262,9 @@ def test_chart_tp_paints_tg_not_later_exit():
         ("2026-12-17 03:52:00", 3671.8, 3673.0, 3671.5, 3672.8, 3668.0, True),
         ("2026-12-17 03:53:00", 3672.8, 3675.0, 3672.5, 3674.5, 3668.0, True),  # BUY
         ("2026-12-17 03:54:00", 3674.5, 3675.5, 3674.0, 3675.2, 3668.0, True),  # fill
-        ("2026-12-17 03:55:00", 3679.0, 3680.5, 3678.5, 3680.2, 3670.0, True),  # TP
-        ("2026-12-17 03:56:00", 3680.0, 3680.2, 3678.0, 3678.5, 3679.0, False),
+        # TP hit (+5) on a flat/red bar so no same-bar BUY re-arm
+        ("2026-12-17 03:55:00", 3680.4, 3680.5, 3679.0, 3679.2, 3670.0, True),  # TP
+        ("2026-12-17 03:56:00", 3679.0, 3679.2, 3678.0, 3678.5, 3679.0, False),
         ("2026-12-17 03:57:00", 3678.5, 3678.8, 3677.0, 3677.5, 3679.0, False),
         ("2026-12-17 03:58:00", 3677.5, 3677.8, 3676.0, 3676.5, 3679.0, False),
         ("2026-12-17 03:59:00", 3676.5, 3676.8, 3674.0, 3674.5, 3679.0, False),  # SELL
