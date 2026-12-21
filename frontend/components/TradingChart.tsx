@@ -55,6 +55,12 @@ function magicLineFromRows(rows: Candle[]): { data: LineData[]; lastBuy: boolean
     });
     prev = value;
   }
+  // Lightweight Charts colors each segment (i-1 -> i) using point i-1's color,
+  // whereas TradingView colors it with point i's color. Shift per-point colors
+  // left by 1 so every color flip (including the live bar) matches TradingView.
+  for (let i = 0; i < data.length - 1; i++) {
+    data[i] = { ...data[i], color: data[i + 1].color };
+  }
   return { data, lastBuy: side };
 }
 
@@ -147,6 +153,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   const sizeRef = useRef<{ w: number; h: number } | null>(null);
   /** Pointer started on right price scale — only then lock price on release */
   const priceScaleDragRef = useRef(false);
+  /** Mouse/touch held on chart — LWC throws "Value is null" if price scale resets mid-drag */
+  const draggingRef = useRef(false);
   /** Forming bar — patched from live bid (MT5 rates are bid OHLC) */
   const lastBarRef = useRef<{
     time: number;
@@ -402,11 +410,14 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     };
     const onPointerDown = (e: PointerEvent) => {
       stopFollow();
+      draggingRef.current = true;
       const rect = el.getBoundingClientRect();
       // Right ~70px = price axis — only then capture vertical lock on release
       priceScaleDragRef.current = e.clientX >= rect.right - 70;
     };
     const onPointerUp = () => {
+      if (!draggingRef.current) return;
+      draggingRef.current = false;
       if (priceScaleDragRef.current) {
         capturePriceLock();
       }
@@ -414,8 +425,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     };
     el.addEventListener("wheel", stopFollow, { passive: true });
     el.addEventListener("pointerdown", onPointerDown);
-    el.addEventListener("pointerup", onPointerUp);
-    el.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
 
     const ro = new ResizeObserver(() => resizeChart());
     ro.observe(el);
@@ -423,8 +434,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     return () => {
       el.removeEventListener("wheel", stopFollow);
       el.removeEventListener("pointerdown", onPointerDown);
-      el.removeEventListener("pointerup", onPointerUp);
-      el.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
       ro.disconnect();
       setChartReady(false);
       chart.remove();
@@ -434,6 +445,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       priceLockRef.current = null;
       sizeRef.current = null;
       priceScaleDragRef.current = false;
+      draggingRef.current = false;
       lastBarRef.current = null;
     };
   }, []);
@@ -477,7 +489,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     async function load() {
       // Do not cancel in-flight loads on every WS snapshot — that left the chart
       // stuck on "Loading chart from MT5…" forever (refreshKey thrashed the effect).
-      if (loading) return;
+      if (loading || draggingRef.current) return;
       if (!chartReady || !candleRef.current || !chartRef.current) return;
       loading = true;
       try {
@@ -606,7 +618,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
 
     // Wait one frame so chart refs exist after mount / Strict Mode remount
     const boot = window.setTimeout(load, 50);
-    const pollMs = tf === "M1" ? 2000 : tf === "M5" ? 5000 : 10000;
+    const pollMs = tf === "M1" ? 2000 : tf === "M5" ? 3000 : 2000;
     const id = window.setInterval(load, pollMs);
     return () => {
       alive = false;

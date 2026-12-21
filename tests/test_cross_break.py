@@ -48,6 +48,22 @@ def test_setup_sell_on_cross_down_close_below():
     assert (side, level, sl) == (-1, 97.0, 101.5)
 
 
+def test_setup_sell_blocked_while_line_blue():
+    side, _, _ = cross_break_setup(
+        open_=3685.88, high=3690.32, low=3672.23, close=3672.57,
+        magic=3675.184, prev_magic=3675.184, prev_close=3685.82, is_bull=True,
+    )
+    assert side == 0
+
+
+def test_setup_buy_blocked_while_line_red():
+    side, _, _ = cross_break_setup(
+        open_=99.0, high=102.0, low=98.5, close=101.0, magic=97.0, prev_magic=100.0, prev_close=99.2,
+        is_bull=False,
+    )
+    assert side == 0
+
+
 def test_setup_ignores_wick_touch_without_cross():
     # Opened above the line, dipped through, closed above → not a cross
     side, _, _ = cross_break_setup(

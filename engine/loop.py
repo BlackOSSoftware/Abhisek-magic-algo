@@ -878,6 +878,14 @@ class LiveEngine:
                 side="BUY" if side == 1 else "SELL",
                 status="FILLED",
             )
+        self._reverse_on_fill(side, float(fill["fill"]), entry_ts)
+
+    def _reverse_on_fill(self, side: int, price: float, exit_ts: int) -> None:
+        """Trend Break: a fill on one side closes any open opposite leg."""
+        if self.strategy.strategy_mode != "trend_break":
+            return
+        if any(leg.side == -side for leg in self.strategy.state.legs):
+            self._close_side(-side, reason="SIGNAL", fallback_price=price, exit_ts=exit_ts)
 
     def _execute_fill(self, fill: dict) -> None:
         side = int(fill["side"])
@@ -967,6 +975,7 @@ class LiveEngine:
                 side="BUY" if side == 1 else "SELL",
                 status="FILLED",
             )
+        self._reverse_on_fill(side, float(fill["fill"]), entry_ts)
 
     def _close_leg(self, cl: dict) -> None:
         ticket = cl.get("ticket")
@@ -1007,6 +1016,8 @@ class LiveEngine:
         self.strategy.state.today_pnl += pnl
         if reason == "TP":
             self.strategy.state.tp_count += 1
+            if self.strategy.strategy_mode == "trend_break":
+                self.strategy.state.need_touch_side = int(leg.side)
         elif reason == "SL":
             self.strategy.state.sl_count += 1
         elif reason == "STEP":
@@ -1922,14 +1933,17 @@ class LiveEngine:
             from engine.arm_signals import parse_session_hhmm, strategy_arm_flags
             from engine.magic import compute_full
 
-            tm = compute_full(
-                df,
+            has_forming = forming is not None and len(forming) == 1
+            df_calc = pd.concat([df, forming], ignore_index=True) if has_forming else df
+            tm_all = compute_full(
+                df_calc,
                 cci_period=self.settings.cci_period,
                 atr_multiplier=self.settings.atr_multiplier,
                 atr_period=self.settings.atr_period,
             )
+            tm = (tm_all.iloc[:-1] if has_forming else tm_all).copy()
+            fr_tm = tm_all.iloc[-1] if has_forming else None
             # Wipe Magic price-cross flags — never send those to the chart
-            tm = tm.copy()
             tm["buy_signal"] = False
             tm["sell_signal"] = False
 
@@ -1968,18 +1982,21 @@ class LiveEngine:
                         "tp_sell": bool(tp_sell[i]),
                     }
                 )
-            # Forming bar: OHLC only, never arm markers
-            if forming is not None and len(forming) == 1:
-                fr = forming.iloc[0]
+            # Forming bar: live OHLC + Magic line, never arm markers
+            if has_forming and fr_tm is not None:
                 out.append(
                     {
-                        "time": int(pd.Timestamp(fr["time"]).timestamp()),
-                        "open": float(fr["open"]),
-                        "high": float(fr["high"]),
-                        "low": float(fr["low"]),
-                        "close": float(fr["close"]),
-                        "magic_trend": None,
-                        "is_bull": None,
+                        "time": int(pd.Timestamp(fr_tm["time"]).timestamp()),
+                        "open": float(fr_tm["open"]),
+                        "high": float(fr_tm["high"]),
+                        "low": float(fr_tm["low"]),
+                        "close": float(fr_tm["close"]),
+                        "magic_trend": float(fr_tm["magic_trend"])
+                        if pd.notna(fr_tm["magic_trend"])
+                        else None,
+                        "is_bull": (True if bool(fr_tm["is_bull"]) else False)
+                        if pd.notna(fr_tm.get("is_bull")) and pd.notna(fr_tm["magic_trend"])
+                        else None,
                         "buy_signal": False,
                         "sell_signal": False,
                         "exit_buy": False,

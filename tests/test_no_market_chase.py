@@ -118,6 +118,8 @@ def test_opposite_red_keeps_buy_pending():
     s.state.is_bull = True
     s.state.color_streak = 5
     s.state.prev_high = 3691.0
+    s.state.prev_magic = 3690.0  # setup candle closes above blue line
+    s.state.prev_close = 3691.5
     s.state.prev_was_green = True
     s.state.day_key = "2026-12-16"
     s.state.day_high = 3720.0
@@ -223,7 +225,7 @@ def test_blue_confirm_bar_no_green_count_later_green_arms():
     assert s.state.is_bull is True
     assert s.state.color_streak == 1
 
-    # 2nd blue bar — still early (streak < 3)
+    # 2nd blue bar — 2-candle rule allows green break BUY
     d1 = s.on_closed_bar(
         bar_ts=1503,
         open_=3660.38,
@@ -238,7 +240,7 @@ def test_blue_confirm_bar_no_green_count_later_green_arms():
         arms_enabled=True,
         is_bull=True,
     )
-    assert d1.new_pending == []
+    assert len(d1.new_pending) == 1 and d1.new_pending[0].side == 1
     assert s.state.color_streak == 2
 
     # 3rd blue bar + green break → BUY (Logic1 closes SELL)
@@ -400,6 +402,7 @@ def test_logic1_buy_signal_closes_all_sells():
     s.state.is_bull = True
     s.state.color_streak = 5
     s.state.prev_magic = 3660.0
+    s.state.prev_close = 3661.0  # setup candle closes above blue line
     s.state.prev_high = 3660.0
     s.state.prev_low = 3658.0
     s.state.prev_was_green = True
@@ -505,6 +508,7 @@ def test_buy_sell_flip_resets_gap_allows_first_entry():
     s.state.is_bull = True
     s.state.color_streak = 5
     s.state.prev_magic = 3657.0
+    s.state.prev_close = 3658.0  # setup candle closes above blue line
     s.state.prev_high = 3658.97
     s.state.prev_was_green = True
     # Old BUY gap ref would block 3659.27 (< 3pts below 3661.25)
@@ -839,6 +843,7 @@ def test_first_turn_blue_1645_no_buy_established_1651_buys():
     s.state.is_bull = False
     s.state.color_streak = 4
     s.state.prev_magic = 3651.2
+    s.state.prev_close = 3652.0  # setup candle closes above blue line
     s.state.prev_high = 3650.23
     s.state.prev_low = 3648.84
     s.state.prev_was_green = False
@@ -882,7 +887,7 @@ def test_first_turn_blue_1645_no_buy_established_1651_buys():
         arms_enabled=True,
         is_bull=True,
     )
-    assert d1.new_pending == []  # streak 2 < 3
+    assert len(d1.new_pending) == 1 and d1.new_pending[0].side == 1  # 2-candle rule (streak == 2)
 
     # flick back to red then blue again (like 16:46→16:48)
     s.on_closed_bar(
@@ -987,6 +992,7 @@ def test_sell_mirror_red_close_below_magic():
     s.state.prev_low = 3662.0
     s.state.prev_was_red = True
     s.state.prev_magic = 3661.0
+    s.state.prev_close = 3660.5  # setup candle closes below red line
     s.state.day_key = "2026-12-16"
     s.state.day_high = 3690.0
     s.state.day_low = 3640.0
@@ -1045,6 +1051,7 @@ def test_step_up_while_buy_pending_keeps_gap_blocks_near_second_buy():
     s.state.is_bull = True
     s.state.color_streak = 5
     s.state.prev_magic = 3621.0
+    s.state.prev_close = 3622.0  # setup candle closes above blue line
     s.state.prev_high = 3624.0
     s.state.prev_was_green = True
     s.state.last_arm_px = {1: None, -1: 3638.73}
@@ -1303,6 +1310,8 @@ def test_gap_blocks_near_rearm_allows_stack():
     s.state.is_bull = True
     s.state.color_streak = 5
     s.state.prev_high = 498.0
+    s.state.prev_magic = 495.0
+    s.state.prev_close = 496.0  # setup candle closes above blue line
     s.state.prev_was_green = True
     s.state.day_key = "2026-12-16"
     s.state.day_high = 520.0
@@ -1370,6 +1379,8 @@ def test_replay_1042_arm_then_no_market_chase():
     s.state.is_bull = True
     s.state.color_streak = 5
     s.state.prev_high = 3691.94
+    s.state.prev_magic = 3690.0
+    s.state.prev_close = 3692.5  # setup candle closes above blue line
     s.state.prev_was_green = True
     s.state.day_key = "2026-12-16"
     s.state.day_high = 3723.0

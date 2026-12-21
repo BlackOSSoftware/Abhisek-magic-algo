@@ -712,6 +712,8 @@ def run_red_candle_backtest(
                         leg_just_flipped=leg_just_flipped,
                         color_just_flipped=color_just_flipped,
                         color_streak=color_streak,
+                        prev_close=float(closes[i - 1]) if i > 0 else float("nan"),
+                        prev_magic=float(trend_arr[i - 1]) if i > 0 else float("nan"),
                     )
                 if side != 0:
                     # Logic 1 — opposite signal closes other side

@@ -46,7 +46,15 @@ the rules above apply (no Logic1/Logic2, no gap, no STEP exit):
   • Candle crosses Magic and closes below → next candle breaks its low → SELL
     SL = cross candle high · target = profit_target
   • First bar where the line turns blue/red counts
+  • BUY only while the line is blue, SELL only while it is red
   • Stop is valid for the next candle only
+
+Trend Break mode (strategy_mode="trend_break") — two-candle rule:
+  • Green candle closes above the blue Magic line → next candle breaks its high → BUY
+  • Red candle closes below the red Magic line → next candle breaks its low → SELL
+  • Stop is valid for the next candle only; SL from sl_mode settings, target = profit_target
+  • One position at a time; an opposite fill reverses (closes the open leg)
+  • Chart BUY/SELL marker sits on the candle where the stop actually fills
 """
 
 from __future__ import annotations
@@ -56,7 +64,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-STRATEGY_MODES = ("classic", "cross_break")
+STRATEGY_MODES = ("classic", "cross_break", "trend_break")
 
 
 def normalize_strategy_mode(mode: object) -> str:
@@ -75,6 +83,7 @@ def cross_break_setup(
     prev_close: float,
     buy_enable: bool = True,
     sell_enable: bool = True,
+    is_bull: Optional[bool] = None,
 ) -> tuple[int, Optional[float], Optional[float]]:
     """
     Cross Break mode setup bar → (side, stop_level, sl).
@@ -87,6 +96,7 @@ def cross_break_setup(
     The crossed line is the Magic standing when the candle opened (previous
     bar's value), so the first bar where the line turns blue/red still counts.
     Cross = opened (or previous close) on the other side of that line.
+    Line colour on the cross bar must agree: BUY only on blue, SELL only on red.
     """
     if magic != magic:
         return 0, None, None
@@ -97,6 +107,7 @@ def cross_break_setup(
     pc_ok = prev_close == prev_close
     if (
         buy_enable
+        and is_bull is not False
         and c > ref + 1e-9
         and c > float(magic) + 1e-9
         and (o <= ref + 1e-9 or (pc_ok and float(prev_close) <= ref + 1e-9))
@@ -104,12 +115,46 @@ def cross_break_setup(
         return 1, h, l
     if (
         sell_enable
+        and is_bull is not True
         and c < ref - 1e-9
         and c < float(magic) - 1e-9
         and (o >= ref - 1e-9 or (pc_ok and float(prev_close) >= ref - 1e-9))
     ):
         return -1, l, h
     return 0, None, None
+
+
+def trend_break_setup(
+    *,
+    open_: float,
+    high: float,
+    low: float,
+    close: float,
+    magic: float,
+    is_bull: Optional[bool],
+    buy_enable: bool = True,
+    sell_enable: bool = True,
+    require_touch: bool = False,
+) -> tuple[int, Optional[float]]:
+    """
+    Trend Break setup bar → (side, stop_level).
+
+    BUY : green candle, blue Magic, close above Magic → BUY stop at its high.
+    SELL: red candle, red Magic, close below Magic → SELL stop at its low.
+    When require_touch=True (after a target is hit in the same trend and price
+    has not come back to the line yet), the setup candle must touch the Magic
+    line (low <= magic <= high).
+    """
+    if magic != magic or is_bull is None:
+        return 0, None
+    o, h, l, c, m = float(open_), float(high), float(low), float(close), float(magic)
+    if require_touch and not magic_line_touched(h, l, m):
+        return 0, None
+    if buy_enable and is_bull and c > o and c > m + 1e-9:
+        return 1, h
+    if sell_enable and (not is_bull) and c < o and c < m - 1e-9:
+        return -1, l
+    return 0, None
 
 
 def gap_allows(side: int, level: float, last: Optional[float], reentry_gap: float) -> bool:
@@ -211,35 +256,43 @@ def decide_arm(
     leg_just_flipped: bool = False,
     color_just_flipped: bool = False,
     color_streak: int = 1,
+    prev_close: float = float("nan"),
+    prev_magic: float = float("nan"),
 ) -> int:
     """
     Return +1 BUY, -1 SELL, 0 none. Call AFTER leg_dir / color update.
 
     After Magic color is established (not first turn): blue → green break BUY,
     red → red break SELL. ``color_streak`` counts consecutive same-color bars
-    (need >= 3 so first-turn + one-bar flicker do not arm).
+    (need >= 2 so the first color-flip bar does not arm, 2nd bar onward can).
     """
     if magic != magic:  # NaN
         return 0
     # First Magic color turn — no trade that bar
     if color_just_flipped:
         return 0
-    # STEP flip only blocks while color is still young (not yet established)
-    if leg_just_flipped and int(color_streak) < 3:
+    # STEP flip only blocks on the 1st color-flip bar (streak 1)
+    if leg_just_flipped and int(color_streak) < 2:
         return 0
-    # First turning blue/red is streak 1; wait until color is clearly on
-    if int(color_streak) < 3:
+    # First turning blue/red is streak 1; 2nd candle onward is allowed
+    if int(color_streak) < 2:
         return 0
 
     _ = (leg_dir, step_up, step_dn)
     tv = float(magic)
     cl = float(close)
+    # Setup candle (previous bar) must close on the trend side of Magic:
+    # blue → previous close above Magic; red → previous close below Magic.
+    pc = float(prev_close)
+    pm = float(prev_magic)
+    setup_above = pc == pc and pm == pm and pc > pm
+    setup_below = pc == pc and pm == pm and pc < pm
 
     # Blue already on: green + high-break + close above Magic
-    if buy_enable and is_bull and green_break and cl > tv:
+    if buy_enable and is_bull and green_break and cl > tv and setup_above:
         return 1
     # Red already on: red + low-break + close below Magic
-    if sell_enable and (not is_bull) and red and cl < tv:
+    if sell_enable and (not is_bull) and red and cl < tv and setup_below:
         return -1
 
     return 0
@@ -274,6 +327,17 @@ def strategy_arm_flags(
     exit_buy / exit_sell = Logic1 flatten (adverse STEP or opposite arm).
     tp_buy / tp_sell = profit-target hit on that bar (chart TG marker).
     """
+    if normalize_strategy_mode(strategy_mode) == "trend_break":
+        return trend_break_arm_flags(
+            df,
+            session_start_hour=session_start_hour,
+            session_end_hour=session_end_hour,
+            session_start_minute=session_start_minute,
+            session_end_minute=session_end_minute,
+            buy_enable=buy_enable,
+            sell_enable=sell_enable,
+            profit_target=profit_target,
+        )
     if normalize_strategy_mode(strategy_mode) == "cross_break":
         return cross_break_arm_flags(
             df,
@@ -506,6 +570,8 @@ def strategy_arm_flags(
                 red=bool(red[i]),
                 close=cl,
                 magic=float(magic[i]),
+                prev_close=float(closes[i - 1]) if i > 0 else float("nan"),
+                prev_magic=float(magic[i - 1]) if i > 0 else float("nan"),
                 buy_enable=buy_enable,
                 sell_enable=sell_enable,
                 leg_just_flipped=leg_just_flipped,
@@ -594,6 +660,7 @@ def cross_break_arm_flags(
     lows = df["low"].to_numpy(dtype=float)
     closes = df["close"].to_numpy(dtype=float)
     magic = df["magic_trend"].to_numpy(dtype=float)
+    bull_col = df["is_bull"].tolist() if "is_bull" in df.columns else [None] * n
     try:
         from shared.timezone_utils import in_ist_session
 
@@ -672,6 +739,7 @@ def cross_break_arm_flags(
             prev_close=float(closes[i - 1]) if i > 0 else float("nan"),
             buy_enable=buy_enable,
             sell_enable=sell_enable,
+            is_bull=None if pd.isna(bull_col[i]) else bool(bull_col[i]),
         )
         if side == 0 or level is None or sl is None or pos[side] is not None:
             continue
@@ -680,6 +748,158 @@ def cross_break_arm_flags(
             buy_arm[i] = True
         else:
             sell_arm[i] = True
+
+    return buy_arm, sell_arm, exit_buy, exit_sell, tp_buy, tp_sell
+
+
+def trend_break_arm_flags(
+    df: pd.DataFrame,
+    *,
+    session_start_hour: int = 6,
+    session_end_hour: int = 0,
+    session_start_minute: int = 0,
+    session_end_minute: int = 30,
+    buy_enable: bool = True,
+    sell_enable: bool = True,
+    profit_target: float = 5.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Trend Break chart sim — markers only for trades that actually happen.
+
+    The setup candle arms a stop for the next candle only. BUY/SELL marker is
+    drawn on the candle where the stop fills (nothing for unfilled setups).
+    TG where the target is hit (fill candle included). EXIT where an opposite
+    fill reverses the position, or the day-extreme SL is hit on a later candle
+    (SL first when one candle touches both).
+    """
+    n = len(df)
+    buy_arm = np.zeros(n, dtype=bool)
+    sell_arm = np.zeros(n, dtype=bool)
+    exit_buy = np.zeros(n, dtype=bool)
+    exit_sell = np.zeros(n, dtype=bool)
+    tp_buy = np.zeros(n, dtype=bool)
+    tp_sell = np.zeros(n, dtype=bool)
+    if n == 0 or "magic_trend" not in df.columns:
+        return buy_arm, sell_arm, exit_buy, exit_sell, tp_buy, tp_sell
+
+    opens = df["open"].to_numpy(dtype=float)
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    closes = df["close"].to_numpy(dtype=float)
+    magic = df["magic_trend"].to_numpy(dtype=float)
+    bull_col = df["is_bull"].tolist() if "is_bull" in df.columns else [None] * n
+    times = df["time"].tolist() if "time" in df.columns else [None] * n
+    try:
+        from shared.timezone_utils import in_ist_session
+
+        in_sess = np.array(
+            [
+                in_ist_session(
+                    t,
+                    start_hour=session_start_hour,
+                    end_hour=session_end_hour,
+                    start_minute=session_start_minute,
+                    end_minute=session_end_minute,
+                )
+                if t is not None
+                else True
+                for t in times
+            ],
+            dtype=bool,
+        )
+    except Exception:
+        in_sess = np.ones(n, dtype=bool)
+    try:
+        from engine.session import ist_day_key
+
+        day_keys = [ist_day_key(t, 0.0) if t is not None else "" for t in times]
+    except Exception:
+        day_keys = [""] * n
+
+    pt = float(profit_target) if profit_target and float(profit_target) > 0 else 0.0
+    # side → (setup_bar, stop_level)
+    pend: dict[int, Optional[tuple[int, float]]] = {1: None, -1: None}
+    # (side, entry, sl, tp)
+    pos: Optional[tuple[int, float, float, float]] = None
+    day = None
+    day_hi, day_lo = float("-inf"), float("inf")
+    need_touch_side = 0
+
+    for i in range(n):
+        o, h, l, c = float(opens[i]), float(highs[i]), float(lows[i]), float(closes[i])
+        cur_bull = None if pd.isna(bull_col[i]) else bool(bull_col[i])
+        if day_keys[i] != day:
+            day = day_keys[i]
+            day_hi, day_lo = float("-inf"), float("inf")
+        # SL = day extreme of the closed candles before the fill candle (live parity)
+        prev_hi, prev_lo = day_hi, day_lo
+        day_hi, day_lo = max(day_hi, h), min(day_lo, l)
+
+        filled_now = False
+        for side in (1, -1):
+            p = pend[side]
+            pend[side] = None
+            if p is None or i != p[0] + 1:
+                continue
+            level = p[1]
+            hit = (h >= level) if side == 1 else (l <= level)
+            if not hit or (pos is not None and pos[0] == side):
+                continue
+            fill = max(o, level) if side == 1 else min(o, level)
+            if pos is not None:
+                if pos[0] == 1:
+                    exit_buy[i] = True
+                else:
+                    exit_sell[i] = True
+            if side == 1:
+                sl = prev_lo if np.isfinite(prev_lo) else l
+                pos = (1, fill, sl, fill + pt)
+                buy_arm[i] = True
+            else:
+                sl = prev_hi if np.isfinite(prev_hi) else h
+                pos = (-1, fill, sl, fill - pt)
+                sell_arm[i] = True
+            filled_now = True
+
+        if pos is not None:
+            side, ent, sl, tp = pos
+            hit_sl = (not filled_now) and ((l <= sl) if side == 1 else (h >= sl))
+            hit_tp = pt > 0 and ((h >= tp) if side == 1 else (l <= tp))
+            if hit_sl:
+                if side == 1:
+                    exit_buy[i] = True
+                else:
+                    exit_sell[i] = True
+                pos = None
+            elif hit_tp:
+                if side == 1:
+                    tp_buy[i] = True
+                else:
+                    tp_sell[i] = True
+                need_touch_side = side
+                pos = None
+
+        if need_touch_side != 0 and magic_line_touched(h, l, float(magic[i])):
+            # Price came back to the Magic line after TG → re-entries allowed again
+            need_touch_side = 0
+
+        if not in_sess[i] or not np.isfinite(magic[i]):
+            continue
+        req_touch = cur_bull is not None and need_touch_side == (1 if cur_bull else -1)
+        side, level = trend_break_setup(
+            open_=o,
+            high=h,
+            low=l,
+            close=c,
+            magic=float(magic[i]),
+            is_bull=cur_bull,
+            buy_enable=buy_enable,
+            sell_enable=sell_enable,
+            require_touch=req_touch,
+        )
+        if side == 0 or level is None or (pos is not None and pos[0] == side):
+            continue
+        pend[side] = (i, float(level))
 
     return buy_arm, sell_arm, exit_buy, exit_sell, tp_buy, tp_sell
 

@@ -75,7 +75,7 @@ export type LiveSnapshot = {
   updated_at?: number | null;
 };
 
-export type StrategyMode = "classic" | "cross_break";
+export type StrategyMode = "classic" | "cross_break" | "trend_break";
 
 export type StrategySettings = {
   strategy_name: string;

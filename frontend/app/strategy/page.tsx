@@ -27,6 +27,7 @@ const TIMEFRAMES = ["M1", "M5", "M15"] as const;
 const MODES: { value: StrategyMode; label: string }[] = [
   { value: "classic", label: "Classic (Logic 1 + Logic 2 + Gap)" },
   { value: "cross_break", label: "Cross Break (cross candle → next bar break)" },
+  { value: "trend_break", label: "Trend Break (colour candle on Magic side → next bar break)" },
 ];
 
 // Owned by the System page — Strategy save must not overwrite them with a stale copy
@@ -83,8 +84,9 @@ function normalizeSettings(raw: Partial<StrategySettings> | Record<string, unkno
   const lot = Number(raw.lot ?? 0.01) || 0.01;
   const tfRaw = String(raw.timeframe ?? defaults.timeframe ?? "M1").toUpperCase().trim();
   const timeframe = (TIMEFRAMES as readonly string[]).includes(tfRaw) ? tfRaw : "M1";
+  const modeRaw = String(raw.strategy_mode ?? "").toLowerCase();
   const strategy_mode: StrategyMode =
-    String(raw.strategy_mode ?? "").toLowerCase() === "cross_break" ? "cross_break" : "classic";
+    modeRaw === "cross_break" || modeRaw === "trend_break" ? modeRaw : "classic";
   return {
     ...defaults,
     ...(raw as StrategySettings),
@@ -197,6 +199,8 @@ export default function StrategyPage() {
   const liveDayLow = snap.day_low ?? fallbackLow;
   const liveDayKey = snap.day_key ?? fallbackDay;
   const isCross = form.strategy_mode === "cross_break";
+  const isTrend = form.strategy_mode === "trend_break";
+  const gapOff = isCross || isTrend;
 
   function set<K extends keyof StrategySettings>(key: K, value: StrategySettings[K]) {
     setForm((f) => ({ ...f, [key]: value }));
@@ -208,7 +212,7 @@ export default function StrategyPage() {
     if (
       buyLot <= 0 ||
       sellLot <= 0 ||
-      (!isCross && form.reentry_gap <= 0) ||
+      (!gapOff && form.reentry_gap <= 0) ||
       form.profit_target <= 0
     ) {
       setToast("Invalid volume / gap / target");
@@ -349,6 +353,13 @@ export default function StrategyPage() {
                 Candle crosses Magic and closes above → next candle breaks its high = BUY (SL = cross
                 candle low). Closes below → next candle breaks its low = SELL (SL = cross candle high).
                 Target same as below · no gap · no Logic 1 / Logic 2.
+              </p>
+            )}
+            {isTrend && (
+              <p className="text-xs text-muted mt-2 leading-relaxed">
+                Green candle closes above blue Magic → next candle breaks its high = BUY. Red candle
+                closes below red Magic → next candle breaks its low = SELL. Stop valid for the next
+                candle only · SL / target as below · opposite fill reverses · no gap.
               </p>
             )}
           </Field>
@@ -549,11 +560,19 @@ export default function StrategyPage() {
 
         {/* Re-entry */}
         <Card icon={Layers} title="Re-entry & Stacking">
-          <Field label={isCross ? "Re-entry Gap (off in Cross Break mode)" : "Re-entry Gap"}>
+          <Field
+            label={
+              isCross
+                ? "Re-entry Gap (off in Cross Break mode)"
+                : isTrend
+                  ? "Re-entry Gap (off in Trend Break mode)"
+                  : "Re-entry Gap"
+            }
+          >
             <input
               type="number"
-              className={clsx(inputCls, isCross && "opacity-50 cursor-not-allowed")}
-              disabled={isCross}
+              className={clsx(inputCls, gapOff && "opacity-50 cursor-not-allowed")}
+              disabled={gapOff}
               value={form.reentry_gap}
               onChange={(e) => set("reentry_gap", Number(e.target.value))}
             />
