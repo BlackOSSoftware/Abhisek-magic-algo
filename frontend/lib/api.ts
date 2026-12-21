@@ -60,6 +60,95 @@ export const api = {
       "/live/db/clear?confirm=true",
       { method: "POST" }
     ),
+  runBacktest: (body: {
+    start_date: string;
+    end_date: string;
+    timeframe: string;
+    tp_mode: "fixed_points" | "reverse_only";
+    profit_target: number;
+    lot: number;
+    session_start: string;
+    session_end: string;
+  }) =>
+    req<{
+      start_date: string;
+      end_date: string;
+      symbol: string;
+      timeframe: string;
+      tp_mode: string;
+      profit_target: number;
+      lot: number;
+      bars_analyzed: number;
+      total_trades: number;
+      wins: number;
+      losses: number;
+      win_rate_pct: number;
+      tp_count: number;
+      sl_count: number;
+      reverse_count: number;
+      total_pnl_pts: number;
+      total_pnl_usd: number;
+      avg_pnl_pts: number;
+      avg_win_pts: number;
+      avg_loss_pts: number;
+      profit_factor: number;
+      max_drawdown_pts: number;
+      max_drawdown_usd: number;
+      max_consec_wins: number;
+      max_consec_losses: number;
+      largest_win_usd: number;
+      largest_win_time: string | null;
+      largest_loss_usd: number;
+      largest_loss_time: string | null;
+      monthly: {
+        month: string;
+        trades: number;
+        wins: number;
+        losses: number;
+        win_rate_pct: number;
+        net_usd: number;
+        net_pts: number;
+        max_drawdown_usd: number;
+        largest_win_usd: number;
+        largest_win_time: string | null;
+        largest_loss_usd: number;
+        largest_loss_time: string | null;
+        tp_count: number;
+        sl_count: number;
+        reverse_count: number;
+      }[];
+      equity_curve: { time: string; cum_pnl_pts: number; cum_pnl_usd: number }[];
+      candles: {
+        time: number;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        magic_trend: number | null;
+        is_bull: boolean | null;
+        buy_signal: boolean;
+        sell_signal: boolean;
+        exit_buy: boolean;
+        exit_sell: boolean;
+        tp_buy: boolean;
+        tp_sell: boolean;
+      }[];
+      trades: {
+        idx: number;
+        side: "BUY" | "SELL";
+        setup_time: string;
+        entry_time: string;
+        exit_time: string;
+        entry: number;
+        exit: number;
+        reason: string;
+        pnl_pts: number;
+        pnl_usd: number;
+      }[];
+    }>("/live/backtest/trend-break", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   wsUrl: () => {
     const u = new URL(API_BASE);
     u.protocol = u.protocol === "https:" ? "wss:" : "ws:";

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
+  BarChart3,
   ChartCandlestick,
   LayoutDashboard,
   Settings,
@@ -14,6 +15,7 @@ import clsx from "clsx";
 const items = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
   { href: "/strategy", label: "Strategy", icon: SlidersHorizontal },
+  { href: "/backtest", label: "Backtest", icon: BarChart3 },
   { href: "/system", label: "System Settings", icon: Settings },
 ];
 

@@ -233,6 +233,29 @@ class BrokerMT5:
         df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
         return df[["time", "open", "high", "low", "close", "tick_volume"]].sort_values("time").reset_index(drop=True)
 
+    def copy_rates_range(self, timeframe: str, start_utc, end_utc) -> pd.DataFrame:
+        if not self.ensure() or not self.resolved_symbol:
+            raise RuntimeError("MT5 not ready")
+        mt5 = self._mt5
+        mapping = {
+            "M1": mt5.TIMEFRAME_M1,
+            "M5": mt5.TIMEFRAME_M5,
+            "M15": mt5.TIMEFRAME_M15,
+            "M30": mt5.TIMEFRAME_M30,
+            "H1": mt5.TIMEFRAME_H1,
+            "H4": mt5.TIMEFRAME_H4,
+            "D1": mt5.TIMEFRAME_D1,
+        }
+        tf = mapping.get(timeframe.upper())
+        if tf is None:
+            raise ValueError(f"Unsupported TF {timeframe}")
+        rates = mt5.copy_rates_range(self.resolved_symbol, tf, start_utc, end_utc)
+        if rates is None or len(rates) == 0:
+            raise RuntimeError(f"No rates in range: {mt5.last_error()}")
+        df = pd.DataFrame(rates)
+        df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
+        return df[["time", "open", "high", "low", "close", "tick_volume"]].sort_values("time").reset_index(drop=True)
+
     def positions(self, magic_only: bool = True) -> list[dict] | None:
         """Return open positions, or None if the MT5 query failed (do not treat as flat)."""
         if not self.ensure():

@@ -185,6 +185,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     l: number;
     c: number;
     m?: number | null;
+    t?: number | null;
   } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -200,18 +201,21 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   }
 
   function paintOhlc(
-    bar: { open: number; high: number; low: number; close: number; magic?: number | null },
+    bar: { open: number; high: number; low: number; close: number; magic?: number | null; time?: number | null },
     opts?: { force?: boolean }
   ) {
     if (ohlcHoverRef.current && !opts?.force) return;
     const magic =
       bar.magic != null && Number.isFinite(Number(bar.magic)) ? Number(bar.magic) : null;
+    const time =
+      bar.time != null && Number.isFinite(Number(bar.time)) ? Number(bar.time) : null;
     setOhlc({
       o: Number(bar.open),
       h: Number(bar.high),
       l: Number(bar.low),
       c: Number(bar.close),
       m: magic,
+      t: time,
     });
   }
 
@@ -397,6 +401,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
             low: Number(bar.low),
             close: Number(bar.close),
             magic: magicVal,
+            time: typeof param.time === "number" ? param.time : null,
           },
           { force: true }
         );
@@ -564,6 +569,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
           low: Number(last.low),
           close: Number(last.close),
           magic: lastMagic,
+          time: Math.floor(Number(last.time)),
         });
         setLoadError(null);
 
@@ -730,6 +736,54 @@ export function TradingChart(_props?: { refreshKey?: number }) {
 
       <div className="relative flex-1 w-full min-h-[360px]">
         <div ref={wrapRef} className="absolute inset-0" />
+
+        {ohlc && (
+          <div className="pointer-events-none absolute top-2 left-3 z-10 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded-md border border-border/70 bg-panel/85 backdrop-blur-sm px-2.5 py-1 text-xs tabular shadow-sm">
+            {ohlc.t != null && (
+              <span className="text-muted font-medium">
+                {new Intl.DateTimeFormat("en-GB", {
+                  timeZone: "Asia/Kolkata",
+                  day: "2-digit",
+                  month: "short",
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  hour12: false,
+                }).format(new Date(ohlc.t * 1000))}{" "}
+                IST
+              </span>
+            )}
+            <span>
+              <span className="text-muted">O </span>
+              <span className={ohlc.c >= ohlc.o ? "text-up font-medium" : "text-down font-medium"}>
+                {ohlc.o.toFixed(2)}
+              </span>
+            </span>
+            <span>
+              <span className="text-muted">H </span>
+              <span className={ohlc.c >= ohlc.o ? "text-up font-medium" : "text-down font-medium"}>
+                {ohlc.h.toFixed(2)}
+              </span>
+            </span>
+            <span>
+              <span className="text-muted">L </span>
+              <span className={ohlc.c >= ohlc.o ? "text-up font-medium" : "text-down font-medium"}>
+                {ohlc.l.toFixed(2)}
+              </span>
+            </span>
+            <span>
+              <span className="text-muted">C </span>
+              <span className={ohlc.c >= ohlc.o ? "text-up font-medium" : "text-down font-medium"}>
+                {ohlc.c.toFixed(2)}
+              </span>
+            </span>
+            <span>
+              <span className="text-muted">Magic </span>
+              <span className={buySide ? "text-[#2962FF] font-medium" : "text-[#FF5252] font-medium"}>
+                {ohlc.m != null ? ohlc.m.toFixed(2) : "—"}
+              </span>
+            </span>
+          </div>
+        )}
 
         {barCount === 0 && !loadError && (
           <div className="absolute inset-0 z-[5] flex items-center justify-center pointer-events-none">

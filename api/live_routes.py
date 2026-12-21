@@ -393,3 +393,65 @@ def clear_db(confirm: bool = False) -> dict:
         pass
 
     return {"ok": True, "deleted": deleted, "drained_queue": drained}
+
+
+@router.post("/backtest/trend-break")
+def backtest_trend_break(body: dict[str, Any]) -> dict:
+    """Run Trend Break backtest over an IST date range using live MT5 historical bars."""
+    from datetime import datetime, timedelta, timezone
+
+    from backtest.trend_break_bt import run_trend_break_backtest
+    from shared.timezone_utils import correct_times_to_utc
+
+    start_date = str(body.get("start_date") or "").strip()
+    end_date = str(body.get("end_date") or "").strip()
+    if not start_date or not end_date:
+        raise HTTPException(400, "start_date and end_date (YYYY-MM-DD) are required")
+    try:
+        d0 = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        d1 = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid date format (use YYYY-MM-DD)") from exc
+    if d1 < d0:
+        raise HTTPException(400, "end_date must be >= start_date")
+
+    eng = get_engine()
+    tf = str(body.get("timeframe") or eng.settings.timeframe or "M15").upper().strip()
+    tp_mode = str(body.get("tp_mode") or "fixed_points").strip().lower()
+    if tp_mode not in ("fixed_points", "reverse_only"):
+        tp_mode = "fixed_points"
+    profit_target = float(body.get("profit_target") or eng.settings.profit_target or 5.0)
+    lot = float(body.get("lot") or eng.settings.buy_lot or 0.01)
+    session_start = str(body.get("session_start") or eng.settings.session_start or "00:00")
+    session_end = str(body.get("session_end") or eng.settings.session_end or "23:59")
+
+    # Fetch with 4-day warmup before start_date and 1-day buffer after end_date (broker clock)
+    offset_h = float(getattr(eng, "_broker_offset", 0.0) or 0.0)
+    fetch_start = d0 - timedelta(days=4) - timedelta(hours=offset_h)
+    fetch_end = d1 + timedelta(days=2) - timedelta(hours=offset_h)
+    try:
+        raw = eng.broker.copy_rates_range(tf, fetch_start, fetch_end)
+        df = correct_times_to_utc(raw, offset_h)
+    except Exception as exc:
+        raise HTTPException(502, f"MT5 history fetch failed: {exc}") from exc
+
+    res = run_trend_break_backtest(
+        df,
+        start_date=start_date,
+        end_date=end_date,
+        tp_mode=tp_mode,
+        profit_target=profit_target,
+        lot=lot,
+        point_value=float(getattr(eng.settings, "point_value", 100.0) or 100.0),
+        session_start=session_start,
+        session_end=session_end,
+        cci_period=int(getattr(eng.settings, "cci_period", 20) or 20),
+        atr_period=int(getattr(eng.settings, "atr_period", 5) or 5),
+        atr_multiplier=float(getattr(eng.settings, "atr_multiplier", 1.0) or 1.0),
+    )
+    res["timeframe"] = tf
+    res["tp_mode"] = tp_mode
+    res["profit_target"] = profit_target
+    res["lot"] = lot
+    res["symbol"] = eng.settings.symbol
+    return res
