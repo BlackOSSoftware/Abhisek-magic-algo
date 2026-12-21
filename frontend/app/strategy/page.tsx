@@ -27,7 +27,7 @@ const TIMEFRAMES = ["M1", "M5", "M15"] as const;
 const MODES: { value: StrategyMode; label: string }[] = [
   { value: "classic", label: "Classic (Logic 1 + Logic 2 + Gap)" },
   { value: "cross_break", label: "Cross Break (cross candle → next bar break)" },
-  { value: "trend_break", label: "Trend Break (colour candle on Magic side → next bar break)" },
+  { value: "trend_break", label: "Trend Break (colour candle on Magic side → any bar break)" },
 ];
 
 // Owned by the System page — Strategy save must not overwrite them with a stale copy
@@ -200,7 +200,9 @@ export default function StrategyPage() {
   const liveDayKey = snap.day_key ?? fallbackDay;
   const isCross = form.strategy_mode === "cross_break";
   const isTrend = form.strategy_mode === "trend_break";
+  const isReverseOnly = isTrend && form.tp_mode === "reverse_only";
   const gapOff = isCross || isTrend;
+  const slOff = isCross || isReverseOnly;
 
   function set<K extends keyof StrategySettings>(key: K, value: StrategySettings[K]) {
     setForm((f) => ({ ...f, [key]: value }));
@@ -213,16 +215,16 @@ export default function StrategyPage() {
       buyLot <= 0 ||
       sellLot <= 0 ||
       (!gapOff && form.reentry_gap <= 0) ||
-      form.profit_target <= 0
+      (!isReverseOnly && form.profit_target <= 0)
     ) {
       setToast("Invalid volume / gap / target");
       return;
     }
-    if (!isCross && form.buy_sl_mode === "manual" && !(Number(form.buy_sl_manual) > 0)) {
+    if (!slOff && form.buy_sl_mode === "manual" && !(Number(form.buy_sl_manual) > 0)) {
       setToast("BUY SL points required");
       return;
     }
-    if (!isCross && form.sell_sl_mode === "manual" && !(Number(form.sell_sl_manual) > 0)) {
+    if (!slOff && form.sell_sl_mode === "manual" && !(Number(form.sell_sl_manual) > 0)) {
       setToast("SELL SL points required");
       return;
     }
@@ -244,7 +246,7 @@ export default function StrategyPage() {
         buy_lot: buyLot,
         sell_lot: sellLot,
         lot: buyLot,
-        tp_mode: "fixed_points",
+        tp_mode: isReverseOnly ? "reverse_only" : "fixed_points",
         tp_manual_price: null,
         max_buy_legs: 9999,
         max_sell_legs: 9999,
@@ -357,9 +359,8 @@ export default function StrategyPage() {
             )}
             {isTrend && (
               <p className="text-xs text-muted mt-2 leading-relaxed">
-                Green candle closes above blue Magic → next candle breaks its high = BUY. Red candle
-                closes below red Magic → next candle breaks its low = SELL. Stop valid for the next
-                candle only · SL / target as below · opposite fill reverses · no gap.
+                Green candle closes above blue Magic → any later candle breaks high = BUY (mirror
+                for SELL). Choose Target Points or Reverse Only in the Take Profit box below.
               </p>
             )}
           </Field>
@@ -471,11 +472,13 @@ export default function StrategyPage() {
             <Info size={12} />
             {isCross
               ? "Cross Break mode: SL = cross candle low (BUY) / high (SELL) — settings below not used"
-              : "Manual mode uses POINTS from entry (BUY = Entry − pts · SELL = Entry + pts)"}
+              : isReverseOnly
+                ? "Reverse Only target: NO Stop Loss — exits only on opposite BUY ↔ SELL reversal"
+                : "Manual mode uses POINTS from entry (BUY = Entry − pts · SELL = Entry + pts)"}
           </p>
           <fieldset
-            disabled={isCross}
-            className={clsx("grid grid-cols-1 sm:grid-cols-2 gap-3", isCross && "opacity-50")}
+            disabled={slOff}
+            className={clsx("grid grid-cols-1 sm:grid-cols-2 gap-3", slOff && "opacity-50")}
           >
             <Field label="BUY Stop Loss">
               <select
@@ -542,10 +545,23 @@ export default function StrategyPage() {
 
         {/* Take Profit */}
         <Card icon={Target} title="Take Profit">
-          <Field label="Target Points">
+          {isTrend && (
+            <Field label="Target Mode (Trend Break)">
+              <select
+                className={inputCls}
+                value={form.tp_mode === "reverse_only" ? "reverse_only" : "fixed_points"}
+                onChange={(e) => set("tp_mode", e.target.value as StrategySettings["tp_mode"])}
+              >
+                <option value="fixed_points">Target Points (TG + touch re-entry)</option>
+                <option value="reverse_only">Reverse Only (no TG/SL, exit only on BUY ↔ SELL)</option>
+              </select>
+            </Field>
+          )}
+          <Field label={isReverseOnly ? "Target Points (off in Reverse Only)" : "Target Points"}>
             <input
               type="number"
-              className={inputCls}
+              className={clsx(inputCls, isReverseOnly && "opacity-50 cursor-not-allowed")}
+              disabled={isReverseOnly}
               value={form.profit_target}
               onChange={(e) => {
                 set("profit_target", Number(e.target.value));
@@ -554,7 +570,9 @@ export default function StrategyPage() {
             />
           </Field>
           <p className="text-xs text-muted mt-3">
-            Default Gold target 15 · BUY = Entry + Target · SELL = Entry − Target
+            {isReverseOnly
+              ? "Reverse Only: no target and no stop-loss — trade exits only when an opposite BUY ↔ SELL fills"
+              : "Default Gold target 15 · BUY = Entry + Target · SELL = Entry − Target"}
           </p>
         </Card>
 

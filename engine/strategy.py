@@ -196,12 +196,19 @@ class LiveStrategy:
             return float(entry) + pts
         return float(self.state.day_high)
 
+    def _is_reverse_only(self) -> bool:
+        return self.strategy_mode == "trend_break" and str(self.tp_mode or "").lower() == "reverse_only"
+
     def sl_for_pending(self, p: Optional["PendingOrder"], side: int, entry: float) -> float:
+        if self._is_reverse_only():
+            return 0.0
         if p is not None and getattr(p, "sl", None) is not None:
             return float(p.sl)
         return self._sl_for(side, entry)
 
     def _tp_for(self, side: int, fill: float) -> float:
+        if self._is_reverse_only():
+            return 0.0
         if self.tp_mode == "manual_price" and self.tp_manual_price is not None:
             return float(self.tp_manual_price)
         return fill + self.profit_target if side == 1 else fill - self.profit_target
@@ -702,8 +709,8 @@ class LiveStrategy:
             px_sl = bid if side == 1 else ask
             px_tp = bid if side == 1 else ask
             # more accurate: BUY SL when bid<=sl, TP when bid>=tp
-            hit_sl = (bid <= leg.sl) if side == 1 else (ask >= leg.sl)
-            hit_tp = (bid >= leg.tp) if side == 1 else (ask <= leg.tp)
+            hit_sl = leg.sl > 0 and ((bid <= leg.sl) if side == 1 else (ask >= leg.sl))
+            hit_tp = leg.tp > 0 and ((bid >= leg.tp) if side == 1 else (ask <= leg.tp))
             if hit_sl:
                 d.sl_tp_closes.append(
                     {

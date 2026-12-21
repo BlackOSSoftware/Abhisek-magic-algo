@@ -319,6 +319,7 @@ def strategy_arm_flags(
     pending_expire_bars: int = 1,
     profit_target: float = 5.0,
     strategy_mode: str = "classic",
+    tp_mode: str = "fixed_points",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Returns (buy_arm, sell_arm, exit_buy, exit_sell, tp_buy, tp_sell).
@@ -327,7 +328,8 @@ def strategy_arm_flags(
     exit_buy / exit_sell = Logic1 flatten (adverse STEP or opposite arm).
     tp_buy / tp_sell = profit-target hit on that bar (chart TG marker).
     """
-    if normalize_strategy_mode(strategy_mode) == "trend_break":
+    mode = normalize_strategy_mode(strategy_mode)
+    if mode == "trend_break":
         return trend_break_arm_flags(
             df,
             session_start_hour=session_start_hour,
@@ -337,8 +339,9 @@ def strategy_arm_flags(
             buy_enable=buy_enable,
             sell_enable=sell_enable,
             profit_target=profit_target,
+            reverse_only=(str(tp_mode or "").strip().lower() == "reverse_only"),
         )
-    if normalize_strategy_mode(strategy_mode) == "cross_break":
+    if mode == "cross_break":
         return cross_break_arm_flags(
             df,
             session_start_hour=session_start_hour,
@@ -762,6 +765,7 @@ def trend_break_arm_flags(
     buy_enable: bool = True,
     sell_enable: bool = True,
     profit_target: float = 5.0,
+    reverse_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Trend Break chart sim — markers only for trades that actually happen.
@@ -870,7 +874,7 @@ def trend_break_arm_flags(
             if cur_bull and pend[-1] is not None:
                 pend[-1] = None
 
-        if pos is not None:
+        if pos is not None and not reverse_only:
             side, ent, sl, tp = pos
             hit_sl = (not filled_now) and ((l <= sl) if side == 1 else (h >= sl))
             hit_tp = pt > 0 and ((h >= tp) if side == 1 else (l <= tp))

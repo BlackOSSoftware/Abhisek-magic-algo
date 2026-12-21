@@ -296,3 +296,36 @@ def test_chart_one_candle_colour_flicker_without_touch_keeps_rule():
     assert not sell.any()
     assert list(tpb) == [False, True, False, False, False]
 
+
+def test_chart_reverse_only_no_tg_no_sl_exits_only_on_opposite_fill():
+    df = _df([
+        (100.0, 103.0, 99.5, 102.0, 98.0, True),     # BUY setup @103
+        (102.0, 120.0, 101.9, 118.0, 98.5, True),    # BUY fills 103; +17 pts, NO TG
+        (118.0, 119.0, 80.0, 115.0, 98.5, True),     # dips way below day low, NO SL
+        (115.0, 116.0, 95.0, 96.0, 100.0, False),    # red below red line → SELL setup @95
+        (96.0, 96.5, 90.0, 91.0, 99.5, False),       # breaks 95 → SELL fills + EXIT BUY
+    ])
+    buy, sell, exb, exs, tpb, tps = strategy_arm_flags(
+        df, profit_target=5.0, strategy_mode="trend_break", tp_mode="reverse_only"
+    )
+    assert list(buy) == [False, True, False, False, False]
+    assert list(sell) == [False, False, False, False, True]
+    assert list(exb) == [False, False, False, False, True]
+    assert not exs.any() and not tpb.any() and not tps.any()
+
+
+def test_live_reverse_only_sets_zero_sl_and_tp():
+    s = LiveStrategy(
+        reentry_gap=3.0,
+        profit_target=5.0,
+        use_broker_pending=True,
+        strategy_mode="trend_break",
+        tp_mode="reverse_only",
+    )
+    d = _bar(s, 900, 100.0, 103.0, 99.5, 102.0, 98.0, bull=True)
+    assert len(d.new_pending) == 1
+    p = d.new_pending[0]
+    assert s.sl_for_pending(p, 1, 103.0) == 0.0
+    assert s._tp_for(1, 103.0) == 0.0
+
+

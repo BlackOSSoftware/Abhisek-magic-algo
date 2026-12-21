@@ -228,7 +228,9 @@ def put_settings(body: dict[str, Any]) -> dict:
         )
     )
     if strategy_touch:
-        data["tp_mode"] = "fixed_points"
+        eff_mode = str(data.get("strategy_mode") or stored.get("strategy_mode") or "classic").strip().lower()
+        req_tp = str(data.get("tp_mode") or stored.get("tp_mode") or "fixed_points").strip().lower()
+        data["tp_mode"] = "reverse_only" if (eff_mode == "trend_break" and req_tp == "reverse_only") else "fixed_points"
         data["tp_manual_price"] = None
         # No max-leg UI — keep stacking effectively unlimited
         data["max_buy_legs"] = 9999

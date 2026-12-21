@@ -839,7 +839,10 @@ class LiveEngine:
         fill = dict(fill)
         if price:
             fill["fill"] = float(price)
-            if self.settings.tp_mode == "fixed_points":
+            if self.strategy._is_reverse_only():
+                fill["tp"] = 0.0
+                fill["sl"] = 0.0
+            elif self.settings.tp_mode == "fixed_points":
                 fill["tp"] = (
                     fill["fill"] + self.settings.profit_target
                     if side == 1
@@ -952,7 +955,10 @@ class LiveEngine:
         if price:
             fill["fill"] = float(price)
             # recompute TP relative to actual fill if fixed points
-            if self.settings.tp_mode == "fixed_points":
+            if self.strategy._is_reverse_only():
+                fill["tp"] = 0.0
+                fill["sl"] = 0.0
+            elif self.settings.tp_mode == "fixed_points":
                 fill["tp"] = (
                     fill["fill"] + self.settings.profit_target
                     if side == 1
@@ -1960,6 +1966,7 @@ class LiveEngine:
                 pending_expire_bars=int(getattr(self.settings, "pending_expire_bars", 1)),
                 profit_target=float(getattr(self.settings, "profit_target", 5.0)),
                 strategy_mode=str(getattr(self.settings, "strategy_mode", "classic")),
+                tp_mode=str(getattr(self.settings, "tp_mode", "fixed_points")),
             )
             out = []
             for i, (_, r) in enumerate(tm.iterrows()):
