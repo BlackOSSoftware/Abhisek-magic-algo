@@ -838,12 +838,14 @@ def trend_break_arm_flags(
         filled_now = False
         for side in (1, -1):
             p = pend[side]
-            pend[side] = None
-            if p is None or i != p[0] + 1:
+            if p is None or i <= p[0]:
                 continue
             level = p[1]
             hit = (h >= level) if side == 1 else (l <= level)
-            if not hit or (pos is not None and pos[0] == side):
+            if not hit:
+                continue
+            pend[side] = None
+            if pos is not None and pos[0] == side:
                 continue
             fill = max(o, level) if side == 1 else min(o, level)
             if pos is not None:
@@ -860,6 +862,13 @@ def trend_break_arm_flags(
                 pos = (-1, fill, sl, fill - pt)
                 sell_arm[i] = True
             filled_now = True
+
+        # Cancel any still-unfilled stop if the Magic line flipped against it
+        if cur_bull is not None:
+            if not cur_bull and pend[1] is not None:
+                pend[1] = None
+            if cur_bull and pend[-1] is not None:
+                pend[-1] = None
 
         if pos is not None:
             side, ent, sl, tp = pos

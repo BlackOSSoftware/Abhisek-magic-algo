@@ -530,15 +530,17 @@ class LiveStrategy:
         if st.day_key != day_key:
             st.reset_day(day_key)
 
-        # Next candle has closed without a fill → stop is no longer valid
-        for side in (1, -1):
-            p = st.pending.get(side)
-            if p is None or int(p.bar_ts) >= int(bar_ts):
-                continue
-            p.missed = True
-            d.expired_pendings.append(p)
-            d.clear_pending_sides.append(side)
-            st.pending[side] = None
+        # Cross Break: next candle closed without a fill → stop expires.
+        # Trend Break: stop stays active for any later candle until Magic flips colour.
+        if self.strategy_mode == "cross_break":
+            for side in (1, -1):
+                p = st.pending.get(side)
+                if p is None or int(p.bar_ts) >= int(bar_ts):
+                    continue
+                p.missed = True
+                d.expired_pendings.append(p)
+                d.clear_pending_sides.append(side)
+                st.pending[side] = None
 
         if high > st.day_high:
             st.day_high = float(high)
@@ -564,6 +566,16 @@ class LiveStrategy:
         if st.need_touch_side != 0 and magic == magic and low <= magic <= high:
             # Price came back to the Magic line after TG → re-entries allowed again
             st.need_touch_side = 0
+        if self.strategy_mode == "trend_break":
+            for side in (1, -1):
+                p = st.pending.get(side)
+                if p is None:
+                    continue
+                if (side == 1 and not st.is_bull) or (side == -1 and st.is_bull):
+                    p.missed = True
+                    d.expired_pendings.append(p)
+                    d.clear_pending_sides.append(side)
+                    st.pending[side] = None
 
         if arms_enabled and in_session and magic == magic and math.isfinite(magic):
             trend = self.strategy_mode == "trend_break"

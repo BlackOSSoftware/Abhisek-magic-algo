@@ -102,15 +102,28 @@ def test_chart_sell_marker_on_execution_candle_with_target_same_candle():
     assert not buy.any() and not exb.any() and not exs.any() and not tpb.any()
 
 
-def test_chart_unfilled_setup_shows_nothing():
+def test_chart_unfilled_setup_stays_until_later_break_or_flip():
+    # Setup at bar 0 (@103), bar 1 doesn't break, bar 2 (red) doesn't break,
+    # bar 3 breaks 102.8 (from bar 1's newer setup) → BUY fills on bar 3.
     df = _df([
         (100.0, 103.0, 99.5, 102.0, 98.0, True),    # BUY stop @103
-        (102.0, 102.8, 101.5, 102.5, 98.2, True),   # no break (and 102.8 is the new setup high)
-        (102.5, 102.6, 101.0, 101.2, 98.4, True),   # red candle, no break of 102.8
-        (101.2, 110.0, 101.0, 109.0, 98.6, True),   # breaks old levels late → no fill
+        (102.0, 102.8, 101.5, 102.5, 98.2, True),   # no break → newer BUY stop @102.8
+        (102.5, 102.6, 101.0, 101.2, 98.4, True),   # red candle, no break → stop @102.8 stays
+        (101.2, 104.0, 101.0, 103.5, 98.6, True),   # breaks 102.8 → BUY fills!
     ])
     buy, sell, exb, exs, tpb, tps = _flags(df)
-    assert not buy.any() and not sell.any() and not tpb.any() and not exb.any()
+    assert list(buy) == [False, False, False, True]
+    assert not sell.any() and not tpb.any() and not exb.any()
+
+
+def test_chart_unfilled_setup_cancelled_on_colour_flip():
+    df = _df([
+        (100.0, 103.0, 99.5, 102.0, 98.0, True),    # BUY stop @103
+        (102.0, 102.5, 99.0, 99.5, 104.0, False),   # flips red → BUY stop cancelled
+        (99.5, 110.0, 99.4, 109.0, 104.0, False),   # goes above 103 on red line → no BUY
+    ])
+    buy, *_ = _flags(df)
+    assert not buy.any()
 
 
 def test_chart_no_buy_after_red_candle():
@@ -160,15 +173,20 @@ def test_chart_day_extreme_sl_paints_exit():
     assert not tpb.any()
 
 
-def test_live_arms_stop_with_sl_from_settings_and_expires_next_candle():
+def test_live_arms_stop_with_sl_from_settings_and_stays_until_flip():
     s = _trend_strategy()
     _bar(s, 900, 99.0, 99.4, 97.0, 99.2, 98.0, bull=True)
     d = _bar(s, 1800, 99.2, 103.0, 99.0, 102.0, 98.2, bull=True)
     assert [(p.side, p.level, p.sl) for p in d.new_pending] == [(1, 103.0, None)]
     assert s.sl_for_pending(d.new_pending[0], 1, 103.0) == 97.0
-    d = _bar(s, 2700, 102.0, 102.8, 101.5, 101.6, 98.4, bull=True)  # red, no break
+    # Red candle on blue line, no break → stop stays active
+    d = _bar(s, 2700, 102.0, 102.8, 101.5, 101.6, 98.4, bull=True)
+    assert d.expired_pendings == []
+    assert s.state.pending.get(1) is not None and s.state.pending[1].level == 103.0
+    # Line flips red → BUY stop cancelled
+    d = _bar(s, 3600, 101.6, 101.8, 99.0, 99.5, 104.0, bull=False)
     assert [p.side for p in d.expired_pendings] == [1]
-    assert s.state.pending.get(1) is None and d.new_pending == []
+    assert s.state.pending.get(1) is None
 
 
 def test_live_no_arm_for_red_candle_or_wrong_side_close():
