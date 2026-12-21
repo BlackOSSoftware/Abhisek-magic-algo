@@ -134,7 +134,7 @@ def trend_break_setup(
     is_bull: Optional[bool],
     buy_enable: bool = True,
     sell_enable: bool = True,
-    require_touch: bool = False,
+    require_touch: bool = True,
 ) -> tuple[int, Optional[float]]:
     """
     Trend Break setup bar → (side, stop_level).
@@ -898,7 +898,6 @@ def trend_break_arm_flags(
 
         if not in_sess[i] or not np.isfinite(magic[i]):
             continue
-        req_touch = cur_bull is not None and need_touch_side == (1 if cur_bull else -1)
         side, level = trend_break_setup(
             open_=o,
             high=h,
@@ -908,7 +907,7 @@ def trend_break_arm_flags(
             is_bull=cur_bull,
             buy_enable=buy_enable,
             sell_enable=sell_enable,
-            require_touch=req_touch,
+            require_touch=True,
         )
         if side == 0 or level is None or (pos is not None and pos[0] == side):
             continue

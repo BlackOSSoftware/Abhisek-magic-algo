@@ -68,7 +68,7 @@ class LiveEngine:
             tp_mode=self.settings.tp_mode,
             tp_manual_price=self.settings.tp_manual_price,
             pending_expire_bars=getattr(self.settings, "pending_expire_bars", 1),
-            use_broker_pending=not bool(self.settings.sim_mode),
+            use_broker_pending=False,
             strategy_mode=getattr(self.settings, "strategy_mode", "classic"),
         )
         self.risk = RiskGate(
@@ -369,8 +369,83 @@ class LiveEngine:
         self._sync_open_legs_tp_from_settings()
         self._restore_gap_from_trades()
         self._restore_today_stats_from_db()
+        try:
+            self._restore_trend_break_pending()
+        except Exception as exc:
+            self._emit("pending_restore_failed", {"error": str(exc)})
         self._refresh_state_from_strategy()
         self._publish()
+
+    def _restore_trend_break_pending(self) -> None:
+        """
+        Trend Break stops stay live across candles until Magic flips colour, so a
+        restart must re-arm the latest untouched setup of the current colour run.
+        A setup already broken by a later candle (or the forming one) is not chased.
+        """
+        if self.strategy.strategy_mode != "trend_break" or self.settings.sim_mode:
+            return
+        from engine.arm_signals import trend_break_setup
+        from engine.magic import compute_full
+        from engine.strategy import PendingOrder
+
+        raw = self._copy_strategy_rates(bars=600)
+        if len(raw) < 3:
+            return
+        tm = compute_full(
+            raw,
+            cci_period=self.settings.cci_period,
+            atr_multiplier=self.settings.atr_multiplier,
+            atr_period=self.settings.atr_period,
+        )
+        closed, forming = tm.iloc[:-1], tm.iloc[-1]
+        last_bull = closed["is_bull"].iloc[-1]
+        if pd.isna(last_bull):
+            return
+        bull = bool(last_bull)
+        side = 1 if bull else -1
+        st = self.strategy.state
+        if st.pending.get(side) is not None or any(leg.side == side for leg in st.legs):
+            return
+
+        sh, sm = self.settings.session_start_hm
+        eh, em = self.settings.session_end_hm
+        setup_i, level = None, None
+        for i in range(len(closed) - 1, -1, -1):
+            row = closed.iloc[i]
+            if pd.isna(row["is_bull"]) or bool(row["is_bull"]) != bull:
+                break
+            if not session_active(row["time"], sh, sm, eh, em, 0.0):
+                continue
+            s, lv = trend_break_setup(
+                open_=float(row["open"]),
+                high=float(row["high"]),
+                low=float(row["low"]),
+                close=float(row["close"]),
+                magic=float(row["magic_trend"]),
+                is_bull=bull,
+                buy_enable=bool(getattr(self.settings, "buy_enable", True)),
+                sell_enable=bool(getattr(self.settings, "sell_enable", True)),
+            )
+            if s == side and lv is not None:
+                setup_i, level = i, float(lv)
+                break
+        if setup_i is None:
+            return
+
+        after = pd.concat([closed.iloc[setup_i + 1 :], forming.to_frame().T])
+        if side == 1 and (after["high"].astype(float) >= level).any():
+            return
+        if side == -1 and (after["low"].astype(float) <= level).any():
+            return
+
+        bar_ts = int(pd.Timestamp(closed.iloc[setup_i]["time"]).timestamp())
+        p = PendingOrder(side=side, level=level, bar_ts=bar_ts)
+        st.pending[side] = p
+        st.signal_side = side
+        self._emit(
+            "signal_restored",
+            {"side": "BUY" if side == 1 else "SELL", "level": level, "bar_ts": bar_ts},
+        )
 
     def _loop(self) -> None:
         poll = max(0.01, self.settings.engine_poll_ms / 1000.0)
@@ -758,7 +833,11 @@ class LiveEngine:
 
     def _sync_broker_pendings(self) -> None:
         """Detect stop fills; refill only while local pending still armed; kill orphans."""
-        if self.settings.sim_mode or not self.broker.connected:
+        if (
+            self.settings.sim_mode
+            or not self.broker.connected
+            or not getattr(self.strategy, "use_broker_pending", True)
+        ):
             return
         orders = self.broker.pending_orders(magic_only=True)
         if orders is None:
@@ -892,6 +971,7 @@ class LiveEngine:
 
     def _execute_fill(self, fill: dict) -> None:
         side = int(fill["side"])
+        sent_sl, sent_tp = float(fill["sl"]), float(fill["tp"])
         if self.settings.sim_mode:
             ticket = int(time.time() * 1000) % 2_000_000_000
             price = float(fill["fill"])
@@ -899,33 +979,16 @@ class LiveEngine:
             ok = True
             comment = "sim"
         else:
-            # Live path uses pending stops; market only if sim-style fill still requested
-            res = self.broker.order_pending_stop(
+            # Market order on live breakout
+            res = self.broker.order_market(
                 side=side,
                 lot=float(fill.get("lot", self.strategy.lot_for(side))),
-                price=float(fill["fill"]),
-                sl=float(fill["sl"]),
-                tp=float(fill["tp"]),
+                sl=sent_sl,
+                tp=sent_tp,
                 comment=f"TM{'B' if side == 1 else 'S'}",
             )
             ok, ticket, price, rtt, comment = res.ok, res.ticket, res.price, res.rtt_ms, res.comment
             self.state.update(order_rtt_ms=rtt)
-            # If a true pending was placed (not market fallback), track it — do not book yet
-            if ok and ticket:
-                live_orders = {int(o["ticket"]) for o in self.broker.pending_orders(magic_only=True)}
-                if int(ticket) in live_orders:
-                    pend = self.strategy.state.pending.get(side)
-                    if pend is not None:
-                        pend.broker_ticket = int(ticket)
-                    self._emit(
-                        "pending_placed",
-                        {
-                            "side": "BUY" if side == 1 else "SELL",
-                            "level": float(price or fill["fill"]),
-                            "ticket": int(ticket),
-                        },
-                    )
-                    return
 
         if not ok:
             self._emit(
@@ -964,6 +1027,15 @@ class LiveEngine:
                     if side == 1
                     else fill["fill"] - self.settings.profit_target
                 )
+        # Slippage moved the fill → keep MT5 TP equal to the TP the engine tracks
+        if (
+            not self.settings.sim_mode
+            and ticket
+            and abs(float(fill["tp"]) - sent_tp) > 1e-6
+        ):
+            mod = self.broker.modify_position_sl_tp(int(ticket), sl=float(fill["sl"]), tp=float(fill["tp"]))
+            if not mod.ok:
+                self._emit("tp_sync_failed", {"ticket": int(ticket), "tp": fill["tp"], "comment": mod.comment})
         self.strategy.register_fill(fill, ticket=ticket, entry_ts=entry_ts)
         self._emit(
             "order_filled",
@@ -1066,10 +1138,7 @@ class LiveEngine:
         fallback_price: float,
         exit_ts: int | None = None,
     ) -> None:
-        removed = list(self.strategy.state.legs)
-        # close broker first then book
-        if not self.settings.sim_mode:
-            self.broker.close_side(side)
+        # Close known legs by ticket so the booked trade keeps the real fill price + reason
         for leg in list(self.strategy.state.legs):
             if leg.side != side:
                 continue
@@ -1085,6 +1154,9 @@ class LiveEngine:
             if exit_ts is not None:
                 payload["exit_ts"] = int(exit_ts)
             self._close_leg(payload)
+        # Sweep any magic positions on this side the engine does not track
+        if not self.settings.sim_mode:
+            self.broker.close_side(side)
 
     def _clear_all_magic_pendings(self, *, reason: str) -> int:
         """Cancel every magic pending on MT5 and clear local arms."""
@@ -1246,6 +1318,14 @@ class LiveEngine:
                 px = self.state.bid if leg.side == 1 else self.state.ask
                 if px is None:
                     px = leg.entry
+                reason = "MANUAL"
+                try:
+                    info = self.broker.position_close_info(ticket)
+                except Exception:
+                    info = None
+                if info:
+                    px = float(info.get("price") or px)
+                    reason = str(info.get("reason") or "MANUAL")
                 self._emit(
                     "reconcile_manual_close",
                     {
@@ -1254,6 +1334,7 @@ class LiveEngine:
                         "entry": leg.entry,
                         "exit": float(px),
                         "misses": misses,
+                        "reason": reason,
                     },
                 )
                 self._close_leg(
@@ -1261,7 +1342,7 @@ class LiveEngine:
                         "ticket": ticket,
                         "side": leg.side,
                         "price": float(px),
-                        "reason": "MANUAL",
+                        "reason": reason,
                     }
                 )
                 self._leg_miss_counts.pop(ticket, None)
@@ -1551,7 +1632,7 @@ class LiveEngine:
             tp_mode=s.tp_mode,
             tp_manual_price=s.tp_manual_price,
             pending_expire_bars=getattr(s, "pending_expire_bars", 1),
-            use_broker_pending=not bool(s.sim_mode),
+            use_broker_pending=False,
         )
         # Side turned OFF: pendings / positions of that side per System settings
         turned_off = tuple(
@@ -1598,6 +1679,12 @@ class LiveEngine:
                     self._emit("timeframe_changed", {"timeframe": new_tf, "prev": prev_tf})
             except Exception as exc:
                 self.state.update(error=f"timeframe warm: {exc}")
+        if not user_change and (new_mode != prev_mode or new_tf != prev_tf):
+            try:
+                if self.settings.sim_mode or self.broker.ensure():
+                    self._restore_trend_break_pending()
+            except Exception as exc:
+                self._emit("pending_restore_failed", {"error": str(exc)})
         self.state.update(settings=self.settings.to_public_dict(), magic=self.settings.magic)
         self._emit("settings_reloaded", {"symbol": self.settings.symbol})
         self._refresh_state_from_strategy()
@@ -1947,18 +2034,16 @@ class LiveEngine:
                 atr_multiplier=self.settings.atr_multiplier,
                 atr_period=self.settings.atr_period,
             )
-            tm = (tm_all.iloc[:-1] if has_forming else tm_all).copy()
-            fr_tm = tm_all.iloc[-1] if has_forming else None
             # Wipe Magic price-cross flags — never send those to the chart
-            tm["buy_signal"] = False
-            tm["sell_signal"] = False
+            tm_all["buy_signal"] = False
+            tm_all["sell_signal"] = False
 
             sess = parse_session_hhmm(
                 getattr(self.settings, "session_start", "06:00"),
                 getattr(self.settings, "session_end", "00:30"),
             )
             buy_arm, sell_arm, exit_buy, exit_sell, tp_buy, tp_sell = strategy_arm_flags(
-                tm,
+                tm_all,
                 **sess,
                 buy_enable=bool(getattr(self.settings, "buy_enable", True)),
                 sell_enable=bool(getattr(self.settings, "sell_enable", True)),
@@ -1969,7 +2054,7 @@ class LiveEngine:
                 tp_mode=str(getattr(self.settings, "tp_mode", "fixed_points")),
             )
             out = []
-            for i, (_, r) in enumerate(tm.iterrows()):
+            for i, (_, r) in enumerate(tm_all.iterrows()):
                 out.append(
                     {
                         "time": int(pd.Timestamp(r["time"]).timestamp()),
@@ -1987,29 +2072,6 @@ class LiveEngine:
                         "exit_sell": bool(exit_sell[i]),
                         "tp_buy": bool(tp_buy[i]),
                         "tp_sell": bool(tp_sell[i]),
-                    }
-                )
-            # Forming bar: live OHLC + Magic line, never arm markers
-            if has_forming and fr_tm is not None:
-                out.append(
-                    {
-                        "time": int(pd.Timestamp(fr_tm["time"]).timestamp()),
-                        "open": float(fr_tm["open"]),
-                        "high": float(fr_tm["high"]),
-                        "low": float(fr_tm["low"]),
-                        "close": float(fr_tm["close"]),
-                        "magic_trend": float(fr_tm["magic_trend"])
-                        if pd.notna(fr_tm["magic_trend"])
-                        else None,
-                        "is_bull": (True if bool(fr_tm["is_bull"]) else False)
-                        if pd.notna(fr_tm.get("is_bull")) and pd.notna(fr_tm["magic_trend"])
-                        else None,
-                        "buy_signal": False,
-                        "sell_signal": False,
-                        "exit_buy": False,
-                        "exit_sell": False,
-                        "tp_buy": False,
-                        "tp_sell": False,
                     }
                 )
             return out

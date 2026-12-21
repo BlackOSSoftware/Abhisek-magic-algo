@@ -78,8 +78,7 @@ type ChartMark = {
  */
 function strategyArmMarkers(rows: Candle[]): ChartMark[] {
   const marks: ChartMark[] = [];
-  const closed = rows.length > 1 ? rows.slice(0, -1) : rows;
-  for (const r of closed) {
+  for (const r of rows) {
     if (r.buy_signal) {
       marks.push({
         time: asUtc(r.time) as Time,

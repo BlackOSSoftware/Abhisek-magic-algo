@@ -587,7 +587,6 @@ class LiveStrategy:
         if arms_enabled and in_session and magic == magic and math.isfinite(magic):
             trend = self.strategy_mode == "trend_break"
             if trend:
-                req_touch = st.need_touch_side == (1 if st.is_bull else -1)
                 side, level = trend_break_setup(
                     open_=float(open_),
                     high=float(high),
@@ -597,7 +596,7 @@ class LiveStrategy:
                     is_bull=bool(st.is_bull),
                     buy_enable=self.buy_enable,
                     sell_enable=self.sell_enable,
-                    require_touch=req_touch,
+                    require_touch=True,
                 )
                 sl = None
             else:
