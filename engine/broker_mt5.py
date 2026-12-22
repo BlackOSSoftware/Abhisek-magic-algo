@@ -423,6 +423,24 @@ class BrokerMT5:
             raw=result,
         )
 
+    def position_close_info(self, ticket: int) -> dict | None:
+        """Exit price + reason (TP / SL / MANUAL) of a closed position from MT5 deal history."""
+        if not self.ensure():
+            return None
+        mt5 = self._mt5
+        try:
+            deals = mt5.history_deals_get(position=int(ticket))
+        except Exception:
+            return None
+        if not deals:
+            return None
+        outs = [d for d in deals if int(d.entry) in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_OUT_BY)]
+        if not outs:
+            return None
+        d = outs[-1]
+        reasons = {int(mt5.DEAL_REASON_TP): "TP", int(mt5.DEAL_REASON_SL): "SL"}
+        return {"price": float(d.price), "reason": reasons.get(int(d.reason), "MANUAL")}
+
     def close_side(self, side: int) -> list[OrderResult]:
         results = []
         for p in self.positions(magic_only=True) or []:

@@ -19,7 +19,7 @@ import { formatIst, formatIstTick } from "@/lib/istTime";
 import type { Candle } from "@/lib/types";
 import { useLiveContext } from "@/lib/LiveContext";
 
-const TFS = ["M1", "M5", "M15"] as const;
+const TFS = ["M1", "M15"] as const;
 
 /** Same colors as backtest chart (`trend_magic_mtf._line`). */
 const MAGIC_BULL = "#2962FF";
@@ -617,7 +617,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
 
     // Wait one frame so chart refs exist after mount / Strict Mode remount
     const boot = window.setTimeout(load, 50);
-    const pollMs = tf === "M1" ? 2000 : tf === "M5" ? 3000 : 2000;
+    const pollMs = 2000;
     const id = window.setInterval(load, pollMs);
     return () => {
       alive = false;
@@ -659,6 +659,9 @@ export function TradingChart(_props?: { refreshKey?: number }) {
             </button>
           ))}
         </div>
+        <span className="px-2 py-0.5 rounded bg-border/60 text-muted font-medium">
+          MT5 Time
+        </span>
         <span
           className={`px-2 py-0.5 rounded font-medium ${
             buySide ? "bg-up/15 text-up" : "bg-down/15 text-down"
@@ -676,7 +679,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
           </span>
         )}
         <span className="px-2 py-0.5 rounded bg-black/5 dark:bg-white/5 text-muted">
-          IST
+          MT5
         </span>
         <span className="text-muted ml-1 tabular">
           {snap.bid != null && snap.ask != null

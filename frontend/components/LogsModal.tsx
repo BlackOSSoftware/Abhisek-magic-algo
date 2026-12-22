@@ -111,7 +111,7 @@ export function LogsModal({ open, onClose }: { open: boolean; onClose: () => voi
           <div className="min-w-0 flex-1">
             <h2 className="text-sm font-semibold leading-tight">System Logs</h2>
             <p className="text-[11px] text-muted truncate">
-              Live engine events · IST · {events.length} rows
+              Live engine events · MT5 · {events.length} rows
               {kindsPresent.length ? ` · ${kindsPresent.length} kinds` : ""}
             </p>
           </div>
@@ -177,7 +177,7 @@ export function LogsModal({ open, onClose }: { open: boolean; onClose: () => voi
             <table className="w-full text-xs sm:text-sm">
               <thead className="sticky top-0 bg-panel border-b border-border text-muted text-[10px] uppercase tracking-wide">
                 <tr>
-                  <th className="text-left font-medium px-3 py-2 w-[9.5rem]">Time (IST)</th>
+                  <th className="text-left font-medium px-3 py-2 w-[9.5rem]">Time (MT5)</th>
                   <th className="text-left font-medium px-2 py-2 w-[8.5rem]">Kind</th>
                   <th className="text-left font-medium px-3 py-2">Details</th>
                 </tr>

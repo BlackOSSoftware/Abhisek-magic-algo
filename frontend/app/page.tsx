@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { TradingChart } from "@/components/TradingChart";
 import { useLiveContext } from "@/lib/LiveContext";
+import { formatIstClock } from "@/lib/istTime";
 import clsx from "clsx";
 
 function StatCard({
@@ -120,6 +121,7 @@ export default function DashboardPage() {
               <tr>
                 <th className="text-left px-3 py-1">Ticket</th>
                 <th className="text-left px-3 py-1">Side</th>
+                <th className="text-left px-3 py-1">Signal</th>
                 <th className="text-right px-3 py-1">Lot</th>
                 <th className="text-right px-3 py-1">Entry</th>
                 <th className="text-right px-3 py-1">Current</th>
@@ -131,7 +133,7 @@ export default function DashboardPage() {
             <tbody>
               {snap.open_legs.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="px-3 py-3 text-muted">
+                  <td colSpan={9} className="px-3 py-3 text-muted">
                     No open positions
                   </td>
                 </tr>
@@ -141,6 +143,11 @@ export default function DashboardPage() {
                   <td className="px-3 py-1.5 tabular">{leg.ticket}</td>
                   <td className={clsx("px-3 py-1.5", leg.side === "BUY" ? "text-up" : "text-down")}>
                     {leg.side}
+                  </td>
+                  <td className="px-3 py-1.5 tabular text-muted">
+                    {leg.signal_bar_ts != null
+                      ? `${leg.side} · ${formatIstClock(leg.signal_bar_ts)} MT5`
+                      : "—"}
                   </td>
                   <td className="px-3 py-1.5 text-right tabular">{leg.lot ?? "—"}</td>
                   <td className="px-3 py-1.5 text-right tabular">

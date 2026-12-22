@@ -8,8 +8,6 @@ import {
   Clock3,
   Coins,
   Crosshair,
-  Info,
-  Layers,
   RefreshCcw,
   Save,
   Shield,
@@ -22,13 +20,7 @@ import { api } from "@/lib/api";
 import { useLiveContext } from "@/lib/LiveContext";
 import type { StrategyMode, StrategySettings } from "@/lib/types";
 
-const TIMEFRAMES = ["M1", "M5", "M15"] as const;
-
-const MODES: { value: StrategyMode; label: string }[] = [
-  { value: "classic", label: "Classic (Logic 1 + Logic 2 + Gap)" },
-  { value: "cross_break", label: "Cross Break (cross candle → next bar break)" },
-  { value: "trend_break", label: "Trend Break (colour candle on Magic side → any bar break)" },
-];
+const TIMEFRAMES = ["M1", "M15"] as const;
 
 // Owned by the System page — Strategy save must not overwrite them with a stale copy
 const SYSTEM_KEYS = new Set([
@@ -43,7 +35,7 @@ const SYSTEM_KEYS = new Set([
 const defaults: StrategySettings = {
   strategy_name: "Trend Magic M1",
   timeframe: "M1",
-  strategy_mode: "classic",
+  strategy_mode: "trend_break",
   symbol: "XAUUSD",
   lot: 0.01,
   buy_lot: 0.01,
@@ -60,7 +52,8 @@ const defaults: StrategySettings = {
   reentry_gap: 3,
   max_buy_legs: 9999,
   max_sell_legs: 9999,
-  session_start: "06:00",
+  session_mode: "auto",
+  session_start: "01:00",
   session_end: "00:30",
   off_cancel_pending: true,
   off_close_positions: false,
@@ -84,9 +77,7 @@ function normalizeSettings(raw: Partial<StrategySettings> | Record<string, unkno
   const lot = Number(raw.lot ?? 0.01) || 0.01;
   const tfRaw = String(raw.timeframe ?? defaults.timeframe ?? "M1").toUpperCase().trim();
   const timeframe = (TIMEFRAMES as readonly string[]).includes(tfRaw) ? tfRaw : "M1";
-  const modeRaw = String(raw.strategy_mode ?? "").toLowerCase();
-  const strategy_mode: StrategyMode =
-    modeRaw === "cross_break" || modeRaw === "trend_break" ? modeRaw : "classic";
+  const strategy_mode: StrategyMode = "trend_break";
   return {
     ...defaults,
     ...(raw as StrategySettings),
@@ -198,11 +189,9 @@ export default function StrategyPage() {
   const liveDayHigh = snap.day_high ?? fallbackHigh;
   const liveDayLow = snap.day_low ?? fallbackLow;
   const liveDayKey = snap.day_key ?? fallbackDay;
-  const isCross = form.strategy_mode === "cross_break";
   const isTrend = form.strategy_mode === "trend_break";
   const isReverseOnly = isTrend && form.tp_mode === "reverse_only";
-  const gapOff = isCross || isTrend;
-  const slOff = isCross || isReverseOnly;
+  const gapOff = isTrend;
 
   function set<K extends keyof StrategySettings>(key: K, value: StrategySettings[K]) {
     setForm((f) => ({ ...f, [key]: value }));
@@ -220,11 +209,11 @@ export default function StrategyPage() {
       setToast("Invalid volume / gap / target");
       return;
     }
-    if (!slOff && form.buy_sl_mode === "manual" && !(Number(form.buy_sl_manual) > 0)) {
+    if (form.buy_sl_mode === "manual" && !(Number(form.buy_sl_manual) > 0)) {
       setToast("BUY SL points required");
       return;
     }
-    if (!slOff && form.sell_sl_mode === "manual" && !(Number(form.sell_sl_manual) > 0)) {
+    if (form.sell_sl_mode === "manual" && !(Number(form.sell_sl_manual) > 0)) {
       setToast("SELL SL points required");
       return;
     }
@@ -276,7 +265,7 @@ export default function StrategyPage() {
   }
 
   return (
-    <div className="h-full w-full max-w-6xl mx-auto flex flex-col gap-4">
+    <div className="w-full max-w-6xl mx-auto flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <span className="inline-flex h-10 w-10 items-center justify-center rounded-lg bg-accent/15 text-accent">
@@ -307,21 +296,17 @@ export default function StrategyPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 content-start">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
         {/* General */}
         <Card icon={Coins} title="General">
-          <Field label="Trading Symbol (MT5 search)">
+          <Field label="Symbol">
             <SymbolSearch
               key={symbolKey}
               value={form.symbol}
               onChange={(sym) => set("symbol", sym)}
             />
           </Field>
-          <Field label="Chart / Magic timeframe">
-            <p className="text-xs text-muted mb-2 flex items-center gap-1.5">
-              <Info size={12} />
-              Same Trend Magic runs on this TF — signals + chart both use it.
-            </p>
+          <Field label="Timeframe">
             <select
               className={inputCls}
               value={form.timeframe || "M1"}
@@ -338,127 +323,72 @@ export default function StrategyPage() {
               ))}
             </select>
           </Field>
-          <Field label="Strategy mode">
-            <select
-              className={inputCls}
-              value={form.strategy_mode}
-              onChange={(e) => set("strategy_mode", e.target.value as StrategyMode)}
-            >
-              {MODES.map((m) => (
-                <option key={m.value} value={m.value}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-            {isCross && (
-              <p className="text-xs text-muted mt-2 leading-relaxed">
-                Candle crosses Magic and closes above → next candle breaks its high = BUY (SL = cross
-                candle low). Closes below → next candle breaks its low = SELL (SL = cross candle high).
-                Target same as below · no gap · no Logic 1 / Logic 2.
-              </p>
-            )}
-            {isTrend && (
-              <p className="text-xs text-muted mt-2 leading-relaxed">
-                Green candle closes above blue Magic → any later candle breaks high = BUY (mirror
-                for SELL). Choose Target Points or Reverse Only in the Take Profit box below.
-              </p>
-            )}
-          </Field>
         </Card>
 
         {/* Side enable + separate qty */}
         <Card icon={Crosshair} title="Trade Sides & Qty">
-          <p className="text-xs text-muted mb-3 flex items-center gap-1.5">
-            <Info size={12} />
-            Turn a side off to run BUY-only or SELL-only. Lot is separate per side.
-          </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div
-              className={clsx(
-                "rounded-md border p-3 space-y-3",
-                form.buy_enable ? "border-up/30 bg-up/5" : "border-border opacity-70"
-              )}
-            >
-              <label className="flex items-center justify-between gap-2 cursor-pointer">
-                <span className="inline-flex items-center gap-1.5 text-sm font-medium text-up">
-                  <ArrowUpCircle size={16} /> BUY side
-                </span>
-                <input
-                  type="checkbox"
-                  className="h-4 w-4 accent-[var(--up)]"
-                  checked={!!form.buy_enable}
-                  onChange={(e) => set("buy_enable", e.target.checked)}
-                />
-              </label>
-              <Field label="BUY Lot (e.g. 0.01 / 1 / 2)">
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  max="20"
-                  className={inputCls}
-                  disabled={!form.buy_enable}
-                  value={form.buy_lot}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    set("buy_lot", v);
-                    set("lot", v);
-                  }}
-                />
-              </Field>
-            </div>
-            <div
-              className={clsx(
-                "rounded-md border p-3 space-y-3",
-                form.sell_enable ? "border-down/30 bg-down/5" : "border-border opacity-70"
-              )}
-            >
-              <label className="flex items-center justify-between gap-2 cursor-pointer">
-                <span className="inline-flex items-center gap-1.5 text-sm font-medium text-down">
-                  <ArrowDownCircle size={16} /> SELL side
-                </span>
-                <input
-                  type="checkbox"
-                  className="h-4 w-4 accent-[var(--down)]"
-                  checked={!!form.sell_enable}
-                  onChange={(e) => set("sell_enable", e.target.checked)}
-                />
-              </label>
-              <Field label="SELL Lot (e.g. 0.01 / 1 / 2)">
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  max="20"
-                  className={inputCls}
-                  disabled={!form.sell_enable}
-                  value={form.sell_lot}
-                  onChange={(e) => set("sell_lot", Number(e.target.value))}
-                />
-              </Field>
-            </div>
-          </div>
+          <SideRow
+            tone="up"
+            label="BUY"
+            enabled={!!form.buy_enable}
+            onToggle={(v) => set("buy_enable", v)}
+            lot={form.buy_lot}
+            onLot={(v) => {
+              set("buy_lot", v);
+              set("lot", v);
+            }}
+          />
+          <SideRow
+            tone="down"
+            label="SELL"
+            enabled={!!form.sell_enable}
+            onToggle={(v) => set("sell_enable", v)}
+            lot={form.sell_lot}
+            onLot={(v) => set("sell_lot", v)}
+          />
         </Card>
 
         {/* Session */}
-        <Card icon={Clock3} title="Trading Session">
-          <p className="text-xs text-muted mb-3 flex items-center gap-1.5">
-            <Info size={12} />
-            Asia/Kolkata · outside session = no new arms, SL/TP continue
-          </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Field label="Start Time">
+        <Card icon={Clock3} title="Trading Session · MT5 Time">
+          <Field label="Session Mode">
+            <select
+              className={inputCls}
+              value={form.session_mode === "manual" ? "manual" : "auto"}
+              onChange={(e) => set("session_mode", e.target.value as "auto" | "manual")}
+            >
+              <option value="auto">Auto (MT5)</option>
+              <option value="manual">Manual</option>
+            </select>
+          </Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Start Time (24h)">
               <input
-                type="time"
-                className={inputCls}
+                type="text"
+                inputMode="numeric"
+                maxLength={5}
+                placeholder="01:00"
+                className={clsx(
+                  inputCls,
+                  "tabular",
+                  (form.session_mode ?? "auto") === "auto" && "opacity-50 cursor-not-allowed"
+                )}
+                disabled={(form.session_mode ?? "auto") === "auto"}
                 value={form.session_start}
                 onChange={(e) => set("session_start", e.target.value)}
               />
             </Field>
-            <Field label="End Time">
+            <Field label="End Time (24h)">
               <input
-                type="time"
-                className={inputCls}
+                type="text"
+                inputMode="numeric"
+                maxLength={5}
+                placeholder="22:59"
+                className={clsx(
+                  inputCls,
+                  "tabular",
+                  (form.session_mode ?? "auto") === "auto" && "opacity-50 cursor-not-allowed"
+                )}
+                disabled={(form.session_mode ?? "auto") === "auto"}
                 value={form.session_end}
                 onChange={(e) => set("session_end", e.target.value)}
               />
@@ -466,27 +396,44 @@ export default function StrategyPage() {
           </div>
         </Card>
 
+        {/* Take Profit */}
+        <Card icon={Target} title="Take Profit">
+          {isTrend && (
+            <Field label="Target Mode">
+              <select
+                className={inputCls}
+                value={form.tp_mode === "reverse_only" ? "reverse_only" : "fixed_points"}
+                onChange={(e) => set("tp_mode", e.target.value as StrategySettings["tp_mode"])}
+              >
+                <option value="fixed_points">Fixed Points</option>
+                <option value="reverse_only">Reverse Only</option>
+              </select>
+            </Field>
+          )}
+          <Field label="Target Points">
+            <input
+              type="number"
+              className={clsx(inputCls, isReverseOnly && "opacity-50 cursor-not-allowed")}
+              disabled={isReverseOnly}
+              value={form.profit_target}
+              onChange={(e) => {
+                set("profit_target", Number(e.target.value));
+                set("tp_mode", "fixed_points");
+              }}
+            />
+          </Field>
+        </Card>
+
         {/* Stop Loss */}
-        <Card icon={Shield} title="Stop Loss">
-          <p className="text-xs text-muted mb-3 flex items-center gap-1.5">
-            <Info size={12} />
-            {isCross
-              ? "Cross Break mode: SL = cross candle low (BUY) / high (SELL) — settings below not used"
-              : isReverseOnly
-                ? "Reverse Only target: NO Stop Loss — exits only on opposite BUY ↔ SELL reversal"
-                : "Manual mode uses POINTS from entry (BUY = Entry − pts · SELL = Entry + pts)"}
-          </p>
-          <fieldset
-            disabled={slOff}
-            className={clsx("grid grid-cols-1 sm:grid-cols-2 gap-3", slOff && "opacity-50")}
-          >
+        <Card icon={Shield} title="Stop Loss" className="md:col-span-2">
+          <fieldset className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field label="BUY Stop Loss">
               <select
                 className={inputCls}
                 value={form.buy_sl_mode}
                 onChange={(e) => set("buy_sl_mode", e.target.value)}
               >
-                <option value="day_extreme">Today&apos;s IST Day Low</option>
+                <option value="day_extreme">Day Low</option>
                 <option value="manual">Manual Points</option>
               </select>
             </Field>
@@ -516,7 +463,7 @@ export default function StrategyPage() {
                 value={form.sell_sl_mode}
                 onChange={(e) => set("sell_sl_mode", e.target.value)}
               >
-                <option value="day_extreme">Today&apos;s IST Day High</option>
+                <option value="day_extreme">Day High</option>
                 <option value="manual">Manual Points</option>
               </select>
             </Field>
@@ -542,72 +489,6 @@ export default function StrategyPage() {
             )}
           </fieldset>
         </Card>
-
-        {/* Take Profit */}
-        <Card icon={Target} title="Take Profit">
-          {isTrend && (
-            <Field label="Target Mode (Trend Break)">
-              <select
-                className={inputCls}
-                value={form.tp_mode === "reverse_only" ? "reverse_only" : "fixed_points"}
-                onChange={(e) => set("tp_mode", e.target.value as StrategySettings["tp_mode"])}
-              >
-                <option value="fixed_points">Target Points (TG + touch re-entry)</option>
-                <option value="reverse_only">Reverse Only (no TG/SL, exit only on BUY ↔ SELL)</option>
-              </select>
-            </Field>
-          )}
-          <Field label={isReverseOnly ? "Target Points (off in Reverse Only)" : "Target Points"}>
-            <input
-              type="number"
-              className={clsx(inputCls, isReverseOnly && "opacity-50 cursor-not-allowed")}
-              disabled={isReverseOnly}
-              value={form.profit_target}
-              onChange={(e) => {
-                set("profit_target", Number(e.target.value));
-                set("tp_mode", "fixed_points");
-              }}
-            />
-          </Field>
-          <p className="text-xs text-muted mt-3">
-            {isReverseOnly
-              ? "Reverse Only: no target and no stop-loss — trade exits only when an opposite BUY ↔ SELL fills"
-              : "Default Gold target 15 · BUY = Entry + Target · SELL = Entry − Target"}
-          </p>
-        </Card>
-
-        {/* Re-entry */}
-        <Card icon={Layers} title="Re-entry & Stacking">
-          <Field
-            label={
-              isCross
-                ? "Re-entry Gap (off in Cross Break mode)"
-                : isTrend
-                  ? "Re-entry Gap (off in Trend Break mode)"
-                  : "Re-entry Gap"
-            }
-          >
-            <input
-              type="number"
-              className={clsx(inputCls, gapOff && "opacity-50 cursor-not-allowed")}
-              disabled={gapOff}
-              value={form.reentry_gap}
-              onChange={(e) => set("reentry_gap", Number(e.target.value))}
-            />
-          </Field>
-          <div className="mt-3 flex flex-wrap gap-2 text-xs">
-            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-up/10 text-up">
-              <ArrowUpCircle size={12} /> BUY stacks lower
-            </span>
-            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-down/10 text-down">
-              <ArrowDownCircle size={12} /> SELL stacks upper
-            </span>
-            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-accent/10 text-accent">
-              <Crosshair size={12} /> Same-side gap required · no max leg cap
-            </span>
-          </div>
-        </Card>
-
       </div>
     </div>
   );
@@ -616,22 +497,82 @@ export default function StrategyPage() {
 function Card({
   icon: Icon,
   title,
+  className,
   children,
 }: {
   icon: LucideIcon;
   title: string;
+  className?: string;
   children: ReactNode;
 }) {
   return (
-    <section className="bg-panel border border-border rounded-lg p-4">
-      <div className="flex items-center gap-2 mb-3">
-        <span className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-accent/10 text-accent">
-          <Icon size={16} />
+    <section className={clsx("bg-panel border border-border rounded-lg p-3 flex flex-col", className)}>
+      <div className="flex items-center gap-2 mb-2.5">
+        <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-accent/10 text-accent">
+          <Icon size={15} />
         </span>
         <h2 className="text-sm font-semibold">{title}</h2>
       </div>
-      {children}
+      <div className="space-y-3">{children}</div>
     </section>
+  );
+}
+
+function SideRow({
+  tone,
+  label,
+  enabled,
+  onToggle,
+  lot,
+  onLot,
+}: {
+  tone: "up" | "down";
+  label: string;
+  enabled: boolean;
+  onToggle: (v: boolean) => void;
+  lot: number | undefined;
+  onLot: (v: number) => void;
+}) {
+  const Icon = tone === "up" ? ArrowUpCircle : ArrowDownCircle;
+  return (
+    <div
+      className={clsx(
+        "flex items-center gap-3 rounded-md border px-3 py-2",
+        enabled
+          ? tone === "up"
+            ? "border-up/30 bg-up/5"
+            : "border-down/30 bg-down/5"
+          : "border-border opacity-70"
+      )}
+    >
+      <label className="flex items-center gap-2 cursor-pointer w-20 shrink-0">
+        <input
+          type="checkbox"
+          className={clsx("h-4 w-4", tone === "up" ? "accent-[var(--up)]" : "accent-[var(--down)]")}
+          checked={enabled}
+          onChange={(e) => onToggle(e.target.checked)}
+        />
+        <span
+          className={clsx(
+            "inline-flex items-center gap-1 text-sm font-medium",
+            tone === "up" ? "text-up" : "text-down"
+          )}
+        >
+          <Icon size={15} /> {label}
+        </span>
+      </label>
+      <span className="text-xs text-muted shrink-0">Lot</span>
+      <input
+        type="number"
+        step="0.01"
+        min="0.01"
+        max="20"
+        className={inputCls}
+        disabled={!enabled}
+        value={lot ?? ""}
+        onChange={(e) => onLot(Number(e.target.value))}
+      />
+    </div>
   );
 }
 

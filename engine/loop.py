@@ -69,7 +69,7 @@ class LiveEngine:
             tp_manual_price=self.settings.tp_manual_price,
             pending_expire_bars=getattr(self.settings, "pending_expire_bars", 1),
             use_broker_pending=False,
-            strategy_mode=getattr(self.settings, "strategy_mode", "classic"),
+            strategy_mode=getattr(self.settings, "strategy_mode", "trend_break"),
         )
         self.risk = RiskGate(
             RiskLimits(
@@ -84,6 +84,7 @@ class LiveEngine:
         self._last_bar_ts: Optional[int] = None
         self._last_m1_ts: Optional[int] = None  # alias kept for older log paths
         self._broker_offset = 0.0
+        self._session_synced_symbol: Optional[str] = None
         self._paused = False
         self._chart_cache: Optional[pd.DataFrame] = None
         self._last_chart_refresh = 0.0
@@ -213,7 +214,6 @@ class LiveEngine:
                                             day_high=self.strategy.state.day_high,
                                             day_low=self.strategy.state.day_low,
                                             today_pnl=round(self.strategy.state.today_pnl, 2),
-                                            signals_today=self.strategy.state.signals_today,
                                         )
                                     try:
                                         from engine.magic import compute_full
@@ -307,13 +307,8 @@ class LiveEngine:
         if acct:
             self.state.update(account_login=acct.get("login"))
 
-        # Detect broker clock offset once
-        try:
-            from shared.timezone_utils import detect_mt5_server_utc_offset_hours
-
-            self._broker_offset = detect_mt5_server_utc_offset_hours(resolved)
-        except Exception:
-            self._broker_offset = 0.0
+        # Keep raw MT5 server clock (0 offset) so chart + session match MT5 terminal
+        self._broker_offset = 0.0
 
         # Day extremes stay M1 (finer); Magic/arms warm on strategy timeframe
         try:
@@ -384,7 +379,7 @@ class LiveEngine:
         """
         if self.strategy.strategy_mode != "trend_break" or self.settings.sim_mode:
             return
-        from engine.arm_signals import trend_break_setup
+        from engine.arm_signals import trend_break_arm_flags, trend_break_setup
         from engine.magic import compute_full
         from engine.strategy import PendingOrder
 
@@ -409,6 +404,40 @@ class LiveEngine:
 
         sh, sm = self.settings.session_start_hm
         eh, em = self.settings.session_end_hm
+
+        # If a chart signal is already active on this side (started mid-trend),
+        # do NOT enter late — wait for the next fresh signal (opposite flip).
+        buy_a, sell_a, ex_b, ex_s, tp_b, tp_s = trend_break_arm_flags(
+            closed,
+            session_start_hour=sh,
+            session_end_hour=eh,
+            session_start_minute=sm,
+            session_end_minute=em,
+            buy_enable=bool(getattr(self.settings, "buy_enable", True)),
+            sell_enable=bool(getattr(self.settings, "sell_enable", True)),
+            profit_target=float(self.settings.profit_target),
+            reverse_only=(str(getattr(self.settings, "tp_mode", "") or "").lower() == "reverse_only"),
+        )
+        chart_side = 0
+        for idx in range(len(closed)):
+            if ex_b[idx] or tp_b[idx]:
+                if chart_side == 1:
+                    chart_side = 0
+            if ex_s[idx] or tp_s[idx]:
+                if chart_side == -1:
+                    chart_side = 0
+            if buy_a[idx]:
+                chart_side = 1
+            if sell_a[idx]:
+                chart_side = -1
+        if chart_side == side:
+            st.skip_trend_side = side
+            self._emit(
+                "trend_already_active",
+                {"side": "BUY" if side == 1 else "SELL", "action": "wait_next_signal"},
+            )
+            return
+        st.skip_trend_side = 0
         setup_i, level = None, None
         for i in range(len(closed) - 1, -1, -1):
             row = closed.iloc[i]
@@ -920,7 +949,6 @@ class LiveEngine:
             fill["fill"] = float(price)
             if self.strategy._is_reverse_only():
                 fill["tp"] = 0.0
-                fill["sl"] = 0.0
             elif self.settings.tp_mode == "fixed_points":
                 fill["tp"] = (
                     fill["fill"] + self.settings.profit_target
@@ -1020,7 +1048,6 @@ class LiveEngine:
             # recompute TP relative to actual fill if fixed points
             if self.strategy._is_reverse_only():
                 fill["tp"] = 0.0
-                fill["sl"] = 0.0
             elif self.settings.tp_mode == "fixed_points":
                 fill["tp"] = (
                     fill["fill"] + self.settings.profit_target
@@ -1212,17 +1239,11 @@ class LiveEngine:
                 and abs(float(local.level) - level) < 1e-9
             ):
                 continue
-            adopted_sl = None
-            if self.strategy.strategy_mode == "cross_break":
-                adopted_sl = getattr(local, "sl", None)
-                if adopted_sl is None and float(o.get("sl") or 0) > 0:
-                    adopted_sl = float(o["sl"])
             self.strategy.state.pending[side] = PendingOrder(
                 side=side,
                 level=level,
                 bar_ts=int(getattr(local, "bar_ts", None) or bar_ts),
                 broker_ticket=ticket,
-                sl=adopted_sl,
             )
             # Seed gap so restart+adopt doesn't allow spam arms near this level
             self.strategy.state.last_arm_px[side] = level
@@ -1590,18 +1611,19 @@ class LiveEngine:
             clean["strategy_name"] = f"Trend Magic {tf}"
         from engine.arm_signals import normalize_strategy_mode
 
-        prev_mode = normalize_strategy_mode(getattr(self.settings, "strategy_mode", "classic"))
+        prev_mode = normalize_strategy_mode(getattr(self.settings, "strategy_mode", "trend_break"))
         prev_enabled = {1: bool(self.settings.buy_enable), -1: bool(self.settings.sell_enable)}
         if "strategy_mode" in clean:
             clean["strategy_mode"] = normalize_strategy_mode(clean["strategy_mode"])
         s = self.settings.model_copy(update=clean)
         self.settings = s
-        new_mode = normalize_strategy_mode(getattr(s, "strategy_mode", "classic"))
+        new_mode = normalize_strategy_mode(getattr(s, "strategy_mode", "trend_break"))
         if new_mode != prev_mode:
             st = self.strategy.state
             st.flat_setup_side = 0
             st.flat_setup_level = None
             st.signal_side = 0
+            st.skip_trend_side = 0
             if user_change:
                 self._switch_cleanup(
                     sides=(1, -1),
@@ -1686,6 +1708,9 @@ class LiveEngine:
             except Exception as exc:
                 self._emit("pending_restore_failed", {"error": str(exc)})
         self.state.update(settings=self.settings.to_public_dict(), magic=self.settings.magic)
+        if str(getattr(self.settings, "session_mode", "auto") or "auto").lower() == "auto":
+            self._session_synced_symbol = None
+            self._auto_sync_broker_session()
         self._emit("settings_reloaded", {"symbol": self.settings.symbol})
         self._refresh_state_from_strategy()
         self._publish()
@@ -1786,7 +1811,6 @@ class LiveEngine:
                 tp_count=self.strategy.state.tp_count,
                 sl_count=self.strategy.state.sl_count,
                 step_count=self.strategy.state.step_count,
-                signals_today=n,
                 day_key=str(day),
             )
         except Exception:
@@ -1810,12 +1834,9 @@ class LiveEngine:
             self._restore_gap_from_trades()
 
         # Gap lines: new same-side trade only outside this threshold
-        cross_mode = self.strategy.strategy_mode == "cross_break"
         gap = float(self.strategy.reentry_gap)
         gap_levels = []
         for side, label in ((1, "BUY"), (-1, "SELL")):
-            if cross_mode:
-                break
             ref = st.last_arm_px.get(side)
             if ref is None:
                 ref = st.last_entry.get(side)
@@ -1837,7 +1858,7 @@ class LiveEngine:
                     "kind": "armed",
                 }
             )
-        if not cross_mode and not any(b["side"] == "BUY" for b in breakout_levels):
+        if not any(b["side"] == "BUY" for b in breakout_levels):
             ph = getattr(st, "prev_high", None)
             if (
                 ph is not None
@@ -1848,7 +1869,7 @@ class LiveEngine:
                 breakout_levels.append(
                     {"side": "BUY", "level": float(ph), "kind": "watch"}
                 )
-        if not cross_mode and not any(b["side"] == "SELL" for b in breakout_levels):
+        if not any(b["side"] == "SELL" for b in breakout_levels):
             pl = getattr(st, "prev_low", None)
             if (
                 pl is not None
@@ -1893,7 +1914,6 @@ class LiveEngine:
             tp_count=st.tp_count,
             sl_count=st.sl_count,
             step_count=st.step_count,
-            signals_today=st.signals_today,
             leg_dir=st.leg_dir,
             day_high=st.day_high if st.day_high != float("-inf") else None,
             day_low=st.day_low if st.day_low != float("inf") else None,
@@ -1917,32 +1937,78 @@ class LiveEngine:
             self.state.update(mt5_connected=False, broker_connected=False)
             return False
         try:
+            acct = self.broker.account_info()
+            acct_login = acct.get("login") if acct else None
+            acct_changed = bool(
+                acct_login and self.state.account_login and acct_login != self.state.account_login
+            )
+            if acct_changed:
+                self.broker.resolved_symbol = None
+                self._session_synced_symbol = None
             if not self.broker.resolved_symbol:
                 resolved = self.broker.resolve_symbol(self.settings.symbol)
                 self.state.update(symbol=resolved)
-            if not self._broker_offset:
-                try:
-                    from shared.timezone_utils import detect_mt5_server_utc_offset_hours
-
-                    self._broker_offset = detect_mt5_server_utc_offset_hours(
-                        self.broker.resolved_symbol
-                    )
-                except Exception:
-                    self._broker_offset = 0.0
+            self._broker_offset = 0.0
             tick = self.broker.tick()
-            acct = self.broker.account_info()
+            if tick is None and self.broker.resolved_symbol:
+                # Symbol may have become invalid after a broker/account switch
+                try:
+                    resolved = self.broker.resolve_symbol(self.settings.symbol)
+                    self.state.update(symbol=resolved)
+                    self._session_synced_symbol = None
+                    tick = self.broker.tick()
+                except Exception:
+                    pass
             self.state.update(
                 mt5_connected=True,
                 broker_connected=True,
+                error=None if tick else self.state.error,
                 bid=tick["bid"] if tick else self.state.bid,
                 ask=tick["ask"] if tick else self.state.ask,
                 last_tick_ts=time.time() if tick else self.state.last_tick_ts,
-                account_login=acct.get("login") if acct else self.state.account_login,
+                account_login=acct_login if acct_login else self.state.account_login,
             )
+            self._auto_sync_broker_session()
             return True
         except Exception as exc:
             self.state.update(error=str(exc), mt5_connected=False)
             return False
+
+    def _auto_sync_broker_session(self) -> None:
+        """Auto-detect broker's daily open/close HH:MM (MT5 time) from M1 bars."""
+        if str(getattr(self.settings, "session_mode", "auto") or "auto").lower() != "auto":
+            return
+        sym = self.broker.resolved_symbol or self.settings.symbol
+        if not sym or self._session_synced_symbol == sym or self.settings.sim_mode:
+            return
+        try:
+            from engine.session import detect_broker_session
+
+            m1 = self.broker.copy_rates_m1(bars=5000)
+            detected = detect_broker_session(m1)
+            self._session_synced_symbol = sym
+            if not detected:
+                return
+            start_str, end_str = detected
+            if (
+                self.settings.session_start != start_str
+                or self.settings.session_end != end_str
+            ):
+                self.settings.session_start = start_str
+                self.settings.session_end = end_str
+                self.state.update(settings=self.settings.model_dump())
+                try:
+                    from api.persistence import save_settings_dict
+
+                    save_settings_dict(self.settings.model_dump())
+                except Exception:
+                    pass
+                self._emit(
+                    "session_auto_detected",
+                    {"symbol": sym, "start": start_str, "end": end_str},
+                )
+        except Exception:
+            pass
 
     def refresh_day_extremes(self, bars: int = 800) -> dict:
         """Detect today's IST day high/low from M1 and push into LiveState."""
@@ -2050,9 +2116,19 @@ class LiveEngine:
                 reentry_gap=float(getattr(self.settings, "reentry_gap", 3.0)),
                 pending_expire_bars=int(getattr(self.settings, "pending_expire_bars", 1)),
                 profit_target=float(getattr(self.settings, "profit_target", 5.0)),
-                strategy_mode=str(getattr(self.settings, "strategy_mode", "classic")),
+                strategy_mode=str(getattr(self.settings, "strategy_mode", "trend_break")),
                 tp_mode=str(getattr(self.settings, "tp_mode", "fixed_points")),
             )
+            strategy_tf = str(getattr(self.settings, "timeframe", None) or "M1").upper().strip()
+            if tf == strategy_tf and len(tm_all) > 0:
+                times_utc = pd.to_datetime(tm_all["time"], utc=True)
+                day_strs = times_utc.dt.strftime("%Y-%m-%d")
+                latest_day = str(day_strs.iloc[-1])
+                today_mask = (day_strs == latest_day).to_numpy()
+                ind_signals_today = int(
+                    ((buy_arm.astype(bool) | sell_arm.astype(bool)) & today_mask).sum()
+                )
+                self.state.update(signals_today=ind_signals_today)
             out = []
             for i, (_, r) in enumerate(tm_all.iterrows()):
                 out.append(

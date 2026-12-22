@@ -109,12 +109,13 @@ def to_utc_aware(
 
 
 def to_ist(t: Any, broker_utc_offset_hours: float = 0.0) -> datetime:
-    return to_utc_aware(t, broker_utc_offset_hours).astimezone(IST)
+    """Return timestamp in MT5 server clock (no IST +05:30 shift)."""
+    return to_utc_aware(t, broker_utc_offset_hours)
 
 
 def format_ist(t: Any, broker_utc_offset_hours: float = 0.0) -> str:
     dt = to_ist(t, broker_utc_offset_hours)
-    return dt.strftime("%Y-%m-%d %H:%M IST")
+    return dt.strftime("%Y-%m-%d %H:%M MT5")
 
 
 def in_ist_session(

@@ -23,15 +23,15 @@ def _engine(**overrides) -> LiveEngine:
 
 def test_mode_change_defaults_cancel_pending_keep_positions():
     eng = _engine()
-    eng._apply_settings({"strategy_mode": "cross_break"}, user_change=True)
-    assert eng.strategy.strategy_mode == "cross_break"
+    eng._apply_settings({"strategy_mode": "trend_break"}, user_change=True)
+    assert eng.strategy.strategy_mode == "trend_break"
     assert eng.strategy.state.pending == {1: None, -1: None}
     eng._close_side.assert_not_called()
 
 
 def test_mode_change_keep_pending_close_positions():
     eng = _engine(mode_change_cancel_pending=False, mode_change_close_positions=True)
-    eng._apply_settings({"strategy_mode": "cross_break"}, user_change=True)
+    eng._apply_settings({"strategy_mode": "trend_break"}, user_change=True)
     assert eng.strategy.state.pending[1] is not None
     assert eng.strategy.state.pending[-1] is not None
     eng._cancel_broker_pending.assert_not_called()
@@ -62,7 +62,7 @@ def test_side_off_keep_everything():
 def test_startup_replay_never_closes_or_cancels():
     eng = _engine(mode_change_close_positions=True, side_off_close_positions=True,
                   side_off_cancel_pending=False, mode_change_cancel_pending=True)
-    eng._apply_settings({"strategy_mode": "cross_break", "sell_enable": False})
+    eng._apply_settings({"strategy_mode": "trend_break", "sell_enable": False})
     eng._close_side.assert_not_called()
     assert eng.strategy.state.pending[1] is not None
     assert eng.strategy.state.pending[-1] is not None

@@ -227,7 +227,7 @@ export default function SystemPage() {
         <section className="bg-panel border border-border rounded-lg p-4 flex flex-col gap-4">
           <SectionTitle icon={Repeat} title="Strategy Mode Change" />
           <p className="text-xs text-muted -mt-2">
-            When Strategy mode is switched (Classic ↔ Cross Break) and saved.
+            When Strategy mode is changed and saved.
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <KeepOrRemove

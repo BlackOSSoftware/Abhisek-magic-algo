@@ -38,6 +38,7 @@ export type OpenLeg = {
   current?: number | null;
   floating_pnl: number;
   entry_ts?: number | null;
+  signal_bar_ts?: number | null;
 };
 
 export type LiveSnapshot = {
@@ -75,13 +76,13 @@ export type LiveSnapshot = {
   updated_at?: number | null;
 };
 
-export type StrategyMode = "classic" | "cross_break" | "trend_break";
+export type StrategyMode = "trend_break";
 
 export type StrategySettings = {
   strategy_name: string;
-  /** Live Magic + arms timeframe (M1 / M5 / M15 / …) */
+  /** Live Magic + arms timeframe (M1 / M15) */
   timeframe: string;
-  /** classic = Logic1/Logic2 + gap · cross_break = Magic cross candle → next-bar break */
+  /** trend_break = colour candle on Magic side → bar break */
   strategy_mode: StrategyMode;
   symbol: string;
   lot: number;
@@ -99,6 +100,7 @@ export type StrategySettings = {
   reentry_gap: number;
   max_buy_legs: number;
   max_sell_legs: number;
+  session_mode?: "auto" | "manual";
   session_start: string;
   session_end: string;
   off_cancel_pending: boolean;

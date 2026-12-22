@@ -1,6 +1,6 @@
-/** Always display times in India Standard Time (UTC+05:30). */
+/** Display times in MT5 server clock (raw MT5 unix timestamps formatted in UTC). */
 
-export const IST_TZ = "Asia/Kolkata";
+export const IST_TZ = "UTC";
 
 function toUnixSec(time: number | { year: number; month: number; day: number }): number {
   if (typeof time === "number") return Math.floor(time);
@@ -26,10 +26,10 @@ function parts(unixSec: number) {
   return out;
 }
 
-/** Crosshair / labels: `15 Dec 17:42 IST` */
+/** Crosshair / labels: `15 Dec 17:42 MT5` */
 export function formatIst(time: number | { year: number; month: number; day: number }): string {
   const p = parts(toUnixSec(time));
-  return `${p.day} ${p.month} ${p.hour}:${p.minute} IST`;
+  return `${p.day} ${p.month} ${p.hour}:${p.minute} MT5`;
 }
 
 /** Axis tick labels for lightweight-charts TickMarkType */
@@ -71,5 +71,5 @@ export function formatIstDateTime(unixSec: number | null | undefined): string {
     month: "2-digit",
     day: "2-digit",
   });
-  return `${monthNum} ${p.hour}:${p.minute} IST`;
+  return `${monthNum} ${p.hour}:${p.minute} MT5`;
 }

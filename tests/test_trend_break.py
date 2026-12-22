@@ -34,7 +34,7 @@ def _trend_strategy() -> LiveStrategy:
 
 
 def _df(rows):
-    t0 = pd.Timestamp("2026-12-18 04:00", tz="UTC")  # 09:30 IST, inside session
+    t0 = pd.Timestamp("2026-12-18 09:30", tz="UTC")  # 09:30 MT5, inside session
     out = []
     for k, (o, h, l, c, m, bull) in enumerate(rows):
         out.append(
@@ -177,7 +177,7 @@ def test_live_arms_stop_with_sl_from_settings_and_stays_until_flip():
     s = _trend_strategy()
     _bar(s, 900, 99.0, 99.4, 97.0, 99.2, 98.0, bull=True)
     d = _bar(s, 1800, 99.2, 103.0, 99.0, 102.0, 98.2, bull=True)
-    assert [(p.side, p.level, p.sl) for p in d.new_pending] == [(1, 103.0, None)]
+    assert [(p.side, p.level) for p in d.new_pending] == [(1, 103.0)]
     assert s.sl_for_pending(d.new_pending[0], 1, 103.0) == 97.0
     # Red candle on blue line, no break → stop stays active
     d = _bar(s, 2700, 102.0, 102.8, 101.5, 101.6, 98.4, bull=True)
@@ -297,24 +297,40 @@ def test_chart_one_candle_colour_flicker_without_touch_keeps_rule():
     assert list(tpb) == [False, True, False, False, False]
 
 
-def test_chart_reverse_only_no_tg_no_sl_exits_only_on_opposite_fill():
+def test_chart_reverse_only_no_tg_exits_on_day_extreme_sl():
     df = _df([
         (100.0, 103.0, 99.5, 102.0, 98.0, True),     # BUY setup @103
-        (102.0, 120.0, 101.9, 118.0, 98.5, True),    # BUY fills 103; +17 pts, NO TG
-        (118.0, 119.0, 80.0, 115.0, 98.5, True),     # dips way below day low, NO SL
+        (102.0, 120.0, 101.9, 118.0, 98.5, True),    # BUY fills 103 (SL = day low 99.5); +17 pts, NO TG
+        (118.0, 119.0, 80.0, 115.0, 98.5, True),     # dips below 99.5 → SL EXIT BUY
         (115.0, 116.0, 95.0, 96.0, 100.0, False),    # red below red line → SELL setup @95
-        (96.0, 96.5, 90.0, 91.0, 99.5, False),       # breaks 95 → SELL fills + EXIT BUY
+        (96.0, 96.5, 90.0, 91.0, 99.5, False),       # breaks 95 → SELL fills (flat, no EXIT)
     ])
     buy, sell, exb, exs, tpb, tps = strategy_arm_flags(
         df, profit_target=5.0, strategy_mode="trend_break", tp_mode="reverse_only"
     )
     assert list(buy) == [False, True, False, False, False]
     assert list(sell) == [False, False, False, False, True]
-    assert list(exb) == [False, False, False, False, True]
+    assert list(exb) == [False, False, True, False, False]
     assert not exs.any() and not tpb.any() and not tps.any()
 
 
-def test_live_reverse_only_sets_zero_sl_and_tp():
+def test_chart_reverse_only_opposite_fill_reverses_before_sl():
+    df = _df([
+        (100.0, 103.0, 99.5, 102.0, 98.0, True),     # BUY setup @103
+        (102.0, 120.0, 101.9, 118.0, 98.5, True),    # BUY fills 103 (SL 99.5), NO TG
+        (115.0, 116.0, 100.0, 101.0, 102.0, False),  # red below red line → SELL setup @100
+        (101.0, 101.5, 99.8, 99.9, 101.5, False),    # breaks 100 → SELL fills + EXIT BUY
+    ])
+    buy, sell, exb, exs, tpb, tps = strategy_arm_flags(
+        df, profit_target=5.0, strategy_mode="trend_break", tp_mode="reverse_only"
+    )
+    assert list(buy) == [False, True, False, False]
+    assert list(sell) == [False, False, False, True]
+    assert list(exb) == [False, False, False, True]
+    assert not tpb.any() and not tps.any()
+
+
+def test_live_reverse_only_sends_day_extreme_sl_and_no_tp():
     s = LiveStrategy(
         reentry_gap=3.0,
         profit_target=5.0,
@@ -325,7 +341,21 @@ def test_live_reverse_only_sets_zero_sl_and_tp():
     d = _bar(s, 900, 100.0, 103.0, 99.5, 102.0, 98.0, bull=True)
     assert len(d.new_pending) == 1
     p = d.new_pending[0]
-    assert s.sl_for_pending(p, 1, 103.0) == 0.0
+    assert s.sl_for_pending(p, 1, 103.0) == 99.5  # day low
     assert s._tp_for(1, 103.0) == 0.0
+
+
+def test_live_skip_trend_side_blocks_until_opposite_flip():
+    s = _trend_strategy()
+    s.state.skip_trend_side = -1
+    # Red candle below red line while skip_trend_side == -1 → must NOT arm SELL
+    d1 = _bar(s, 900, 100.0, 100.5, 97.0, 98.0, 102.0, bull=False)
+    assert d1.new_pending == []
+    assert s.state.skip_trend_side == -1
+    # Magic flips blue + green candle above blue line → clears skip and arms BUY
+    d2 = _bar(s, 1800, 98.0, 104.0, 97.5, 103.0, 99.0, bull=True)
+    assert s.state.skip_trend_side == 0
+    assert [(p.side, p.level) for p in d2.new_pending] == [(1, 104.0)]
+
 
 

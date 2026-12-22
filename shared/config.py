@@ -25,7 +25,7 @@ def _parse_hhmm(value: str, default_h: int, default_m: int) -> tuple[int, int]:
         return default_h, default_m
 
 
-ALLOWED_TIMEFRAMES = ("M1", "M5", "M15")
+ALLOWED_TIMEFRAMES = ("M1", "M15")
 
 
 def timeframe_seconds(tf: str) -> int:
@@ -45,8 +45,8 @@ class Settings(BaseModel):
     strategy_name: str = "Trend Magic M1"
     # Chart + live arms run on this MT5 timeframe (same Magic indicator)
     timeframe: str = "M1"
-    # classic = Logic1/Logic2 + gap · cross_break = Magic cross candle → next-bar break
-    strategy_mode: str = "classic"
+    # trend_break = colour candle on Magic side → bar break
+    strategy_mode: str = "trend_break"
     mt5_path: Optional[str] = None
     symbol: str = "XAUUSD"
     magic: int = 26041501
@@ -59,6 +59,7 @@ class Settings(BaseModel):
     # Armed stop dies after this many strategy-TF bars if not filled (1 = next bar only)
     pending_expire_bars: int = 1
     point_value: float = 100.0
+    session_mode: str = "auto"  # "auto" (MT5 broker open/close) | "manual"
     session_start: str = "06:00"
     session_end: str = "00:30"
     # Soft caps only — UI no longer exposes these; keep high for "unlimited" stacking
@@ -89,7 +90,7 @@ class Settings(BaseModel):
     # Algo OFF behaviour
     off_cancel_pending: bool = True
     off_close_positions: bool = False
-    # Strategy mode switched (classic ↔ cross_break)
+    # Strategy mode switched (classic ↔ trend_break)
     mode_change_cancel_pending: bool = True
     mode_change_close_positions: bool = False
     # BUY or SELL side turned OFF — applies to that side's orders only
