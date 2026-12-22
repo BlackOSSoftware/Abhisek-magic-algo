@@ -721,6 +721,13 @@ class LiveEngine:
                     status="EXPIRED",
                 )
 
+        for side in getattr(decision, "signal_close_sides", []) or []:
+            self._close_side_at_market(
+                side,
+                reason="SIGNAL",
+                fallback_price=decision.step_exit_price or (bid if side == 1 else ask),
+            )
+
         for fill in decision.fills:
             self._execute_fill(fill)
 

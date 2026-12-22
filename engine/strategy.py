@@ -564,6 +564,10 @@ class LiveStrategy:
 
         if arms_enabled and in_session and magic == magic and math.isfinite(magic):
             req_touch = st.need_touch_side == (1 if st.is_bull else -1)
+            # In Only-SELL / Only-BUY mode, still watch opposite setups while a
+            # position is open so an opposite breakout closes the open trade.
+            allow_buy_setup = self.buy_enable or any(leg.side == -1 for leg in st.legs)
+            allow_sell_setup = self.sell_enable or any(leg.side == 1 for leg in st.legs)
             side, level = trend_break_setup(
                 open_=float(open_),
                 high=float(high),
@@ -571,8 +575,8 @@ class LiveStrategy:
                 close=float(close),
                 magic=float(magic),
                 is_bull=bool(st.is_bull),
-                buy_enable=self.buy_enable,
-                sell_enable=self.sell_enable,
+                buy_enable=allow_buy_setup,
+                sell_enable=allow_sell_setup,
                 require_touch=req_touch,
             )
             already_same = any(leg.side == side for leg in st.legs) or st.skip_trend_side == side
@@ -657,6 +661,11 @@ class LiveStrategy:
                         "lot": self.lot_for(side),
                     }
                 )
+            elif not enabled and any(leg.side == -side for leg in st.legs):
+                # Disabled side breakout → exit opposite open trade without opening a new one
+                if -side not in d.signal_close_sides:
+                    d.signal_close_sides.append(-side)
+                d.step_exit_price = float(fill)
             st.pending[side] = None
             d.clear_pending_sides.append(side)
 
