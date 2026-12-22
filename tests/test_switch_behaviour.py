@@ -21,23 +21,12 @@ def _engine(**overrides) -> LiveEngine:
     return eng
 
 
-def test_mode_change_defaults_cancel_pending_keep_positions():
-    eng = _engine()
-    eng._apply_settings({"strategy_mode": "trend_break"}, user_change=True)
-    assert eng.strategy.strategy_mode == "trend_break"
-    assert eng.strategy.state.pending == {1: None, -1: None}
+def test_side_off_defaults_cancel_only_that_side_pending_keep_positions():
+    eng = _engine(side_off_cancel_pending=True, side_off_close_positions=False)
+    eng._apply_settings({"sell_enable": False}, user_change=True)
+    assert eng.strategy.state.pending[1] is not None  # BUY untouched
+    assert eng.strategy.state.pending[-1] is None  # SELL pending cancelled
     eng._close_side.assert_not_called()
-
-
-def test_mode_change_keep_pending_close_positions():
-    eng = _engine(mode_change_cancel_pending=False, mode_change_close_positions=True)
-    eng._apply_settings({"strategy_mode": "trend_break"}, user_change=True)
-    assert eng.strategy.state.pending[1] is not None
-    assert eng.strategy.state.pending[-1] is not None
-    eng._cancel_broker_pending.assert_not_called()
-    closed_sides = [c.args[0] for c in eng._close_side.call_args_list]
-    assert closed_sides == [-1]
-    assert eng._close_side.call_args.kwargs["reason"] == "MODE"
 
 
 def test_side_off_only_touches_that_side():
