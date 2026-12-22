@@ -417,19 +417,23 @@ class LiveEngine:
             sell_enable=bool(getattr(self.settings, "sell_enable", True)),
             profit_target=float(self.settings.profit_target),
             reverse_only=(str(getattr(self.settings, "tp_mode", "") or "").lower() == "reverse_only"),
+            buy_sl_mode=str(getattr(self.settings, "buy_sl_mode", "day_extreme")),
+            sell_sl_mode=str(getattr(self.settings, "sell_sl_mode", "day_extreme")),
+            buy_sl_manual=getattr(self.settings, "buy_sl_manual", None),
+            sell_sl_manual=getattr(self.settings, "sell_sl_manual", None),
         )
         chart_side = 0
         for idx in range(len(closed)):
+            if buy_a[idx]:
+                chart_side = 1
+            if sell_a[idx]:
+                chart_side = -1
             if ex_b[idx] or tp_b[idx]:
                 if chart_side == 1:
                     chart_side = 0
             if ex_s[idx] or tp_s[idx]:
                 if chart_side == -1:
                     chart_side = 0
-            if buy_a[idx]:
-                chart_side = 1
-            if sell_a[idx]:
-                chart_side = -1
         if chart_side == side:
             st.skip_trend_side = side
             self._emit(
@@ -1656,6 +1660,29 @@ class LiveEngine:
             pending_expire_bars=getattr(s, "pending_expire_bars", 1),
             use_broker_pending=False,
         )
+        # Side turned ON while engine is running: if that side's trend is already
+        # active (and we have no open leg on it), wait for the running signal to
+        # finish/flip and take the NEXT signal instead of jumping in mid-trend.
+        turned_on = tuple(
+            side
+            for side, enabled in ((1, s.buy_enable), (-1, s.sell_enable))
+            if enabled and not prev_enabled[side]
+        )
+        if user_change and turned_on:
+            st = self.strategy.state
+            cur_side = 1 if st.is_bull else -1
+            for side in turned_on:
+                if cur_side == side and not any(leg.side == side for leg in st.legs):
+                    st.skip_trend_side = side
+                    p = st.pending.get(side)
+                    if p is not None:
+                        self._cancel_broker_pending(p)
+                        st.pending[side] = None
+                    self._emit(
+                        "trend_already_active",
+                        {"side": "BUY" if side == 1 else "SELL", "action": "wait_next_signal"},
+                    )
+
         # Side turned OFF: pendings / positions of that side per System settings
         turned_off = tuple(
             side
