@@ -2118,6 +2118,10 @@ class LiveEngine:
                 profit_target=float(getattr(self.settings, "profit_target", 5.0)),
                 strategy_mode=str(getattr(self.settings, "strategy_mode", "trend_break")),
                 tp_mode=str(getattr(self.settings, "tp_mode", "fixed_points")),
+                buy_sl_mode=str(getattr(self.settings, "buy_sl_mode", "day_extreme")),
+                sell_sl_mode=str(getattr(self.settings, "sell_sl_mode", "day_extreme")),
+                buy_sl_manual=getattr(self.settings, "buy_sl_manual", None),
+                sell_sl_manual=getattr(self.settings, "sell_sl_manual", None),
             )
             strategy_tf = str(getattr(self.settings, "timeframe", None) or "M1").upper().strip()
             if tf == strategy_tf and len(tm_all) > 0:

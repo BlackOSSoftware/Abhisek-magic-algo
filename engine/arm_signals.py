@@ -258,6 +258,10 @@ def strategy_arm_flags(
     profit_target: float = 5.0,
     strategy_mode: str = "trend_break",
     tp_mode: str = "fixed_points",
+    buy_sl_mode: str = "day_extreme",
+    sell_sl_mode: str = "day_extreme",
+    buy_sl_manual: Optional[float] = None,
+    sell_sl_manual: Optional[float] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Returns (buy_arm, sell_arm, exit_buy, exit_sell, tp_buy, tp_sell).
@@ -274,6 +278,10 @@ def strategy_arm_flags(
         sell_enable=sell_enable,
         profit_target=profit_target,
         reverse_only=(str(tp_mode or "").strip().lower() == "reverse_only"),
+        buy_sl_mode=buy_sl_mode,
+        sell_sl_mode=sell_sl_mode,
+        buy_sl_manual=buy_sl_manual,
+        sell_sl_manual=sell_sl_manual,
     )
     n = len(df)
     buy_arm = np.zeros(n, dtype=bool)
@@ -564,6 +572,10 @@ def trend_break_arm_flags(
     sell_enable: bool = True,
     profit_target: float = 5.0,
     reverse_only: bool = False,
+    buy_sl_mode: str = "day_extreme",
+    sell_sl_mode: str = "day_extreme",
+    buy_sl_manual: Optional[float] = None,
+    sell_sl_manual: Optional[float] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Trend Break chart sim — markers only for trades that actually happen.
@@ -655,15 +667,23 @@ def trend_break_arm_flags(
                     exit_buy[i] = True
                 else:
                     exit_sell[i] = True
-            if side == 1:
-                sl = prev_lo if np.isfinite(prev_lo) else l
+                pos = None
+            if side == 1 and buy_enable:
+                if buy_sl_mode == "manual" and buy_sl_manual is not None and float(buy_sl_manual) > 0:
+                    sl = fill - float(buy_sl_manual)
+                else:
+                    sl = prev_lo if np.isfinite(prev_lo) else l
                 pos = (1, fill, sl, fill + pt)
                 buy_arm[i] = True
-            else:
-                sl = prev_hi if np.isfinite(prev_hi) else h
+                filled_now = True
+            elif side == -1 and sell_enable:
+                if sell_sl_mode == "manual" and sell_sl_manual is not None and float(sell_sl_manual) > 0:
+                    sl = fill + float(sell_sl_manual)
+                else:
+                    sl = prev_hi if np.isfinite(prev_hi) else h
                 pos = (-1, fill, sl, fill - pt)
                 sell_arm[i] = True
-            filled_now = True
+                filled_now = True
 
         # Cancel any still-unfilled stop if the Magic line flipped against it
         if cur_bull is not None:
@@ -697,6 +717,10 @@ def trend_break_arm_flags(
         if not in_sess[i] or not np.isfinite(magic[i]):
             continue
         req_touch = cur_bull is not None and need_touch_side == (1 if cur_bull else -1)
+        # Even in Only-SELL / Only-BUY mode, watch opposite setups while a position
+        # is open so an opposite signal paints EXIT S / EXIT B without opening a trade.
+        allow_buy_setup = buy_enable or (pos is not None and pos[0] == -1)
+        allow_sell_setup = sell_enable or (pos is not None and pos[0] == 1)
         side, level = trend_break_setup(
             open_=o,
             high=h,
@@ -704,8 +728,8 @@ def trend_break_arm_flags(
             close=c,
             magic=float(magic[i]),
             is_bull=cur_bull,
-            buy_enable=buy_enable,
-            sell_enable=sell_enable,
+            buy_enable=allow_buy_setup,
+            sell_enable=allow_sell_setup,
             require_touch=req_touch,
         )
         if side == 0 or level is None or (pos is not None and pos[0] == side):

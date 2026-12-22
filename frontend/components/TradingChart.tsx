@@ -3,8 +3,10 @@
 import { useEffect, useRef, useState } from "react";
 import {
   createChart,
+  LineStyle,
   LineType,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
   type CandlestickData,
   type LineData,
@@ -144,6 +146,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   const chartRef = useRef<IChartApi | null>(null);
   const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const magicRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const buySlLineRef = useRef<IPriceLine | null>(null);
+  const sellSlLineRef = useRef<IPriceLine | null>(null);
   const autoScrollRef = useRef(true);
   const rangeRef = useRef<LogicalRange | null>(null);
   /** After user scales right price axis — keep this window when live price updates */
@@ -625,6 +629,100 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       window.clearInterval(id);
     };
   }, [tf, chartReady, snap.settings?.profit_target]); // refreshKey intentionally NOT here — polling updates the chart
+
+  // Draw live BUY SL / SELL SL horizontal price lines for enabled side(s) or open legs
+  useEffect(() => {
+    const series = candleRef.current;
+    if (!chartReady || !series) return;
+
+    const settings = (snap.settings ?? {}) as {
+      buy_enable?: boolean;
+      sell_enable?: boolean;
+      buy_sl_mode?: string;
+      sell_sl_mode?: string;
+      buy_sl_manual?: number | null;
+      sell_sl_manual?: number | null;
+    };
+    const buyEnabled = settings.buy_enable !== false;
+    const sellEnabled = settings.sell_enable !== false;
+    const legs = Array.isArray(snap.open_legs) ? snap.open_legs : [];
+    const openBuy = legs.find((l) => l.side === "BUY" && Number(l.sl) > 0);
+    const openSell = legs.find((l) => l.side === "SELL" && Number(l.sl) > 0);
+
+    let buySlPrice: number | null = null;
+    let buySlTitle = "BUY SL";
+    if (openBuy && Number.isFinite(Number(openBuy.sl))) {
+      buySlPrice = Number(openBuy.sl);
+      buySlTitle = "BUY SL";
+    } else if (buyEnabled) {
+      const m = Number(settings.buy_sl_manual);
+      if (settings.buy_sl_mode === "manual" && Number.isFinite(m) && m > 0 && snap.ask != null) {
+        buySlPrice = Number(snap.ask) - m;
+        buySlTitle = `BUY SL (-${m})`;
+      } else if (snap.day_low != null && Number.isFinite(Number(snap.day_low))) {
+        buySlPrice = Number(snap.day_low);
+        buySlTitle = "BUY SL (Day Low)";
+      }
+    }
+
+    let sellSlPrice: number | null = null;
+    let sellSlTitle = "SELL SL";
+    if (openSell && Number.isFinite(Number(openSell.sl))) {
+      sellSlPrice = Number(openSell.sl);
+      sellSlTitle = "SELL SL";
+    } else if (sellEnabled) {
+      const m = Number(settings.sell_sl_manual);
+      if (settings.sell_sl_mode === "manual" && Number.isFinite(m) && m > 0 && snap.bid != null) {
+        sellSlPrice = Number(snap.bid) + m;
+        sellSlTitle = `SELL SL (+${m})`;
+      } else if (snap.day_high != null && Number.isFinite(Number(snap.day_high))) {
+        sellSlPrice = Number(snap.day_high);
+        sellSlTitle = "SELL SL (Day High)";
+      }
+    }
+
+    if (buySlLineRef.current) {
+      try {
+        series.removePriceLine(buySlLineRef.current);
+      } catch {}
+      buySlLineRef.current = null;
+    }
+    if (buySlPrice !== null && buySlPrice > 0) {
+      buySlLineRef.current = series.createPriceLine({
+        price: buySlPrice,
+        color: "#FF9800",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: buySlTitle,
+      });
+    }
+
+    if (sellSlLineRef.current) {
+      try {
+        series.removePriceLine(sellSlLineRef.current);
+      } catch {}
+      sellSlLineRef.current = null;
+    }
+    if (sellSlPrice !== null && sellSlPrice > 0) {
+      sellSlLineRef.current = series.createPriceLine({
+        price: sellSlPrice,
+        color: "#FF5252",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: sellSlTitle,
+      });
+    }
+  }, [
+    chartReady,
+    snap.open_legs,
+    snap.day_high,
+    snap.day_low,
+    snap.bid,
+    snap.ask,
+    snap.settings,
+  ]);
 
   function zoomBy(factor: number) {
     const chart = chartRef.current;
