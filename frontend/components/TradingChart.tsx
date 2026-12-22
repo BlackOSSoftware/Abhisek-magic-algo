@@ -445,6 +445,8 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       chartRef.current = null;
       candleRef.current = null;
       magicRef.current = null;
+      buySlLineRef.current = null;
+      sellSlLineRef.current = null;
       priceLockRef.current = null;
       sizeRef.current = null;
       priceScaleDragRef.current = false;
@@ -488,6 +490,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
   useEffect(() => {
     let alive = true;
     let loading = false;
+    let lastLoadAt = 0;
 
     async function load() {
       // Do not cancel in-flight loads on every WS snapshot — that left the chart
@@ -495,6 +498,7 @@ export function TradingChart(_props?: { refreshKey?: number }) {
       if (loading || draggingRef.current) return;
       if (!chartReady || !candleRef.current || !chartRef.current) return;
       loading = true;
+      lastLoadAt = Date.now();
       try {
         // Strategy TF gets more history; Magic+arms come from server for every TF
         const res = await api.chartTail(tf === "M1" ? 1500 : 800, tf);
@@ -622,7 +626,14 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     // Wait one frame so chart refs exist after mount / Strict Mode remount
     const boot = window.setTimeout(load, 50);
     const pollMs = 2000;
-    const id = window.setInterval(load, pollMs);
+    // Full reload re-draws every bar; while the user browses history or the tab is
+    // hidden, refresh rarely so pan/zoom stays smooth (live tick still patches last bar).
+    const browsePollMs = 10000;
+    const id = window.setInterval(() => {
+      const browsing = !autoScrollRef.current || document.hidden;
+      if (browsing && Date.now() - lastLoadAt < browsePollMs) return;
+      load();
+    }, pollMs);
     return () => {
       alive = false;
       window.clearTimeout(boot);
@@ -630,99 +641,85 @@ export function TradingChart(_props?: { refreshKey?: number }) {
     };
   }, [tf, chartReady, snap.settings?.profit_target]); // refreshKey intentionally NOT here — polling updates the chart
 
-  // Draw live BUY SL / SELL SL horizontal price lines for enabled side(s) or open legs
+  // Live BUY SL / SELL SL horizontal price lines for enabled side(s) or open legs
+  const slSettings = (snap.settings ?? {}) as {
+    buy_enable?: boolean;
+    sell_enable?: boolean;
+    buy_sl_mode?: string;
+    sell_sl_mode?: string;
+    buy_sl_manual?: number | null;
+    sell_sl_manual?: number | null;
+  };
+  const slLegs = Array.isArray(snap.open_legs) ? snap.open_legs : [];
+  const openBuy = slLegs.find((l) => l.side === "BUY" && Number(l.sl) > 0);
+  const openSell = slLegs.find((l) => l.side === "SELL" && Number(l.sl) > 0);
+
+  let buySlPrice: number | null = null;
+  let buySlTitle = "BUY SL";
+  if (openBuy && Number.isFinite(Number(openBuy.sl))) {
+    buySlPrice = Number(openBuy.sl);
+  } else if (slSettings.buy_enable !== false) {
+    const m = Number(slSettings.buy_sl_manual);
+    if (slSettings.buy_sl_mode === "manual" && Number.isFinite(m) && m > 0 && snap.ask != null) {
+      buySlPrice = Number(snap.ask) - m;
+      buySlTitle = `BUY SL (-${m})`;
+    } else if (snap.day_low != null && Number.isFinite(Number(snap.day_low))) {
+      buySlPrice = Number(snap.day_low);
+      buySlTitle = "BUY SL (Day Low)";
+    }
+  }
+
+  let sellSlPrice: number | null = null;
+  let sellSlTitle = "SELL SL";
+  if (openSell && Number.isFinite(Number(openSell.sl))) {
+    sellSlPrice = Number(openSell.sl);
+  } else if (slSettings.sell_enable !== false) {
+    const m = Number(slSettings.sell_sl_manual);
+    if (slSettings.sell_sl_mode === "manual" && Number.isFinite(m) && m > 0 && snap.bid != null) {
+      sellSlPrice = Number(snap.bid) + m;
+      sellSlTitle = `SELL SL (+${m})`;
+    } else if (snap.day_high != null && Number.isFinite(Number(snap.day_high))) {
+      sellSlPrice = Number(snap.day_high);
+      sellSlTitle = "SELL SL (Day High)";
+    }
+  }
+
+  // Snapshots arrive many times a second — only touch the chart when the SL value changes,
+  // and move the existing line instead of re-creating it.
   useEffect(() => {
     const series = candleRef.current;
     if (!chartReady || !series) return;
-
-    const settings = (snap.settings ?? {}) as {
-      buy_enable?: boolean;
-      sell_enable?: boolean;
-      buy_sl_mode?: string;
-      sell_sl_mode?: string;
-      buy_sl_manual?: number | null;
-      sell_sl_manual?: number | null;
+    const sync = (
+      ref: { current: IPriceLine | null },
+      price: number | null,
+      title: string,
+      color: string
+    ) => {
+      if (price === null || !(price > 0)) {
+        if (ref.current) {
+          try {
+            series.removePriceLine(ref.current);
+          } catch {}
+          ref.current = null;
+        }
+        return;
+      }
+      if (ref.current) {
+        ref.current.applyOptions({ price, title });
+        return;
+      }
+      ref.current = series.createPriceLine({
+        price,
+        color,
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title,
+      });
     };
-    const buyEnabled = settings.buy_enable !== false;
-    const sellEnabled = settings.sell_enable !== false;
-    const legs = Array.isArray(snap.open_legs) ? snap.open_legs : [];
-    const openBuy = legs.find((l) => l.side === "BUY" && Number(l.sl) > 0);
-    const openSell = legs.find((l) => l.side === "SELL" && Number(l.sl) > 0);
-
-    let buySlPrice: number | null = null;
-    let buySlTitle = "BUY SL";
-    if (openBuy && Number.isFinite(Number(openBuy.sl))) {
-      buySlPrice = Number(openBuy.sl);
-      buySlTitle = "BUY SL";
-    } else if (buyEnabled) {
-      const m = Number(settings.buy_sl_manual);
-      if (settings.buy_sl_mode === "manual" && Number.isFinite(m) && m > 0 && snap.ask != null) {
-        buySlPrice = Number(snap.ask) - m;
-        buySlTitle = `BUY SL (-${m})`;
-      } else if (snap.day_low != null && Number.isFinite(Number(snap.day_low))) {
-        buySlPrice = Number(snap.day_low);
-        buySlTitle = "BUY SL (Day Low)";
-      }
-    }
-
-    let sellSlPrice: number | null = null;
-    let sellSlTitle = "SELL SL";
-    if (openSell && Number.isFinite(Number(openSell.sl))) {
-      sellSlPrice = Number(openSell.sl);
-      sellSlTitle = "SELL SL";
-    } else if (sellEnabled) {
-      const m = Number(settings.sell_sl_manual);
-      if (settings.sell_sl_mode === "manual" && Number.isFinite(m) && m > 0 && snap.bid != null) {
-        sellSlPrice = Number(snap.bid) + m;
-        sellSlTitle = `SELL SL (+${m})`;
-      } else if (snap.day_high != null && Number.isFinite(Number(snap.day_high))) {
-        sellSlPrice = Number(snap.day_high);
-        sellSlTitle = "SELL SL (Day High)";
-      }
-    }
-
-    if (buySlLineRef.current) {
-      try {
-        series.removePriceLine(buySlLineRef.current);
-      } catch {}
-      buySlLineRef.current = null;
-    }
-    if (buySlPrice !== null && buySlPrice > 0) {
-      buySlLineRef.current = series.createPriceLine({
-        price: buySlPrice,
-        color: "#FF9800",
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: true,
-        title: buySlTitle,
-      });
-    }
-
-    if (sellSlLineRef.current) {
-      try {
-        series.removePriceLine(sellSlLineRef.current);
-      } catch {}
-      sellSlLineRef.current = null;
-    }
-    if (sellSlPrice !== null && sellSlPrice > 0) {
-      sellSlLineRef.current = series.createPriceLine({
-        price: sellSlPrice,
-        color: "#FF5252",
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: true,
-        title: sellSlTitle,
-      });
-    }
-  }, [
-    chartReady,
-    snap.open_legs,
-    snap.day_high,
-    snap.day_low,
-    snap.bid,
-    snap.ask,
-    snap.settings,
-  ]);
+    sync(buySlLineRef, buySlPrice, buySlTitle, "#FF9800");
+    sync(sellSlLineRef, sellSlPrice, sellSlTitle, "#FF5252");
+  }, [chartReady, buySlPrice, buySlTitle, sellSlPrice, sellSlTitle]);
 
   function zoomBy(factor: number) {
     const chart = chartRef.current;

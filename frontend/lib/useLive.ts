@@ -48,12 +48,32 @@ export function useLive() {
     let dead = false;
     let retry: ReturnType<typeof setTimeout> | null = null;
     let poll: ReturnType<typeof setInterval> | null = null;
+    // Engine publishes ~20/s; re-rendering the whole dashboard that often makes the
+    // chart janky on slower machines. Keep only the newest snapshot, flush ≤5/s.
+    let pendingSnap: LiveSnapshot | null = null;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastFlush = 0;
+    const SNAP_MIN_MS = 200;
+
+    function pushSnap(next: LiveSnapshot) {
+      pendingSnap = next;
+      if (flushTimer) return;
+      const wait = Math.max(0, SNAP_MIN_MS - (Date.now() - lastFlush));
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        lastFlush = Date.now();
+        if (!dead && pendingSnap) {
+          setSnap(pendingSnap);
+          pendingSnap = null;
+        }
+      }, wait);
+    }
 
     async function boot() {
       try {
         const s = (await api.status()) as LiveSnapshot;
         if (!dead) {
-          setSnap(mergeSnap(s as unknown as Record<string, unknown>));
+          pushSnap(mergeSnap(s as unknown as Record<string, unknown>));
           setRestOk(true);
         }
       } catch {
@@ -75,11 +95,11 @@ export function useLive() {
         try {
           const data = JSON.parse(ev.data);
           if (data?.type === "ping" && data.snapshot) {
-            setSnap(mergeSnap(data.snapshot));
+            pushSnap(mergeSnap(data.snapshot));
             return;
           }
           if (data?.bid != null || data?.ask != null || data?.engine) {
-            setSnap(mergeSnap(data));
+            pushSnap(mergeSnap(data));
           }
         } catch {
           /* ignore */
@@ -95,7 +115,7 @@ export function useLive() {
         .status()
         .then((s) => {
           if (dead) return;
-          setSnap(mergeSnap(s as unknown as Record<string, unknown>));
+          pushSnap(mergeSnap(s as unknown as Record<string, unknown>));
           setRestOk(true);
         })
         .catch(() => {
@@ -107,6 +127,7 @@ export function useLive() {
       dead = true;
       if (retry) clearTimeout(retry);
       if (poll) clearInterval(poll);
+      if (flushTimer) clearTimeout(flushTimer);
       wsRef.current?.close();
     };
   }, []);
