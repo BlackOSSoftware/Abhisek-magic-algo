@@ -371,42 +371,25 @@ class LiveEngine:
         self._refresh_state_from_strategy()
         self._publish()
 
-    def _restore_trend_break_pending(self) -> None:
-        """
-        Trend Break stops stay live across candles until Magic flips colour, so a
-        restart must re-arm the latest untouched setup of the current colour run.
-        A setup already broken by a later candle (or the forming one) is not chased.
-        """
-        if self.strategy.strategy_mode != "trend_break" or self.settings.sim_mode:
-            return
-        from engine.arm_signals import trend_break_arm_flags, trend_break_setup
+    def _trend_break_frame(self) -> Optional[pd.DataFrame]:
         from engine.magic import compute_full
-        from engine.strategy import PendingOrder
 
         raw = self._copy_strategy_rates(bars=600)
         if len(raw) < 3:
-            return
-        tm = compute_full(
+            return None
+        return compute_full(
             raw,
             cci_period=self.settings.cci_period,
             atr_multiplier=self.settings.atr_multiplier,
             atr_period=self.settings.atr_period,
         )
-        closed, forming = tm.iloc[:-1], tm.iloc[-1]
-        last_bull = closed["is_bull"].iloc[-1]
-        if pd.isna(last_bull):
-            return
-        bull = bool(last_bull)
-        side = 1 if bull else -1
-        st = self.strategy.state
-        if st.pending.get(side) is not None or any(leg.side == side for leg in st.legs):
-            return
+
+    def _chart_running_side(self, closed: pd.DataFrame) -> int:
+        """Side whose chart signal is still open (not yet TP/exit) on the last closed bar; 0 if none."""
+        from engine.arm_signals import trend_break_arm_flags
 
         sh, sm = self.settings.session_start_hm
         eh, em = self.settings.session_end_hm
-
-        # If a chart signal is already active on this side (started mid-trend),
-        # do NOT enter late — wait for the next fresh signal (opposite flip).
         buy_a, sell_a, ex_b, ex_s, tp_b, tp_s = trend_break_arm_flags(
             closed,
             session_start_hour=sh,
@@ -434,7 +417,38 @@ class LiveEngine:
             if ex_s[idx] or tp_s[idx]:
                 if chart_side == -1:
                     chart_side = 0
-        if chart_side == side:
+        return chart_side
+
+    def _restore_trend_break_pending(self) -> None:
+        """
+        Trend Break stops stay live across candles until Magic flips colour, so a
+        restart must re-arm the latest untouched setup of the current colour run.
+        A setup already broken by a later candle (or the forming one) is not chased.
+        """
+        if self.strategy.strategy_mode != "trend_break" or self.settings.sim_mode:
+            return
+        from engine.arm_signals import trend_break_setup
+        from engine.strategy import PendingOrder
+
+        tm = self._trend_break_frame()
+        if tm is None:
+            return
+        closed, forming = tm.iloc[:-1], tm.iloc[-1]
+        last_bull = closed["is_bull"].iloc[-1]
+        if pd.isna(last_bull):
+            return
+        bull = bool(last_bull)
+        side = 1 if bull else -1
+        st = self.strategy.state
+        if st.pending.get(side) is not None or any(leg.side == side for leg in st.legs):
+            return
+
+        sh, sm = self.settings.session_start_hm
+        eh, em = self.settings.session_end_hm
+
+        # If a chart signal is already active on this side (started mid-trend),
+        # do NOT enter late — wait for the next fresh signal (opposite flip).
+        if self._chart_running_side(closed) == side:
             st.skip_trend_side = side
             self._emit(
                 "trend_already_active",
@@ -1135,6 +1149,9 @@ class LiveEngine:
             self.strategy.state.tp_count += 1
             if self.strategy.strategy_mode == "trend_break":
                 self.strategy.state.need_touch_side = int(leg.side)
+        elif reason == "MANUAL":
+            if self.strategy.strategy_mode == "trend_break":
+                self.strategy.state.skip_trend_side = int(leg.side)
         elif reason == "SL":
             self.strategy.state.sl_count += 1
         elif reason == "STEP":
@@ -1668,9 +1685,10 @@ class LiveEngine:
             pending_expire_bars=getattr(s, "pending_expire_bars", 1),
             use_broker_pending=False,
         )
-        # Side turned ON while engine is running: if that side's trend is already
-        # active (and we have no open leg on it), wait for the running signal to
-        # finish/flip and take the NEXT signal instead of jumping in mid-trend.
+        # Side turned ON while engine is running: if that side's chart signal is
+        # still running (no TP/exit yet) and we have no open leg on it, wait for
+        # the next signal instead of jumping in mid-trend. If that signal already
+        # hit TP/exit, no lock — the next fresh signal of this trend is taken.
         turned_on = tuple(
             side
             for side, enabled in ((1, s.buy_enable), (-1, s.sell_enable))
@@ -1679,8 +1697,23 @@ class LiveEngine:
         if user_change and turned_on:
             st = self.strategy.state
             cur_side = 1 if st.is_bull else -1
+            running_side: Optional[int] = None
+            if new_mode == "trend_break" and not s.sim_mode:
+                try:
+                    tm = self._trend_break_frame()
+                    if tm is not None:
+                        running_side = self._chart_running_side(tm.iloc[:-1])
+                except Exception as exc:
+                    self._emit("chart_check_failed", {"error": str(exc)})
             for side in turned_on:
                 if cur_side == side and not any(leg.side == side for leg in st.legs):
+                    if running_side is not None and running_side != side:
+                        st.skip_trend_side = 0
+                        self._emit(
+                            "trend_signal_done",
+                            {"side": "BUY" if side == 1 else "SELL", "action": "take_next_signal"},
+                        )
+                        continue
                     st.skip_trend_side = side
                     p = st.pending.get(side)
                     if p is not None:
