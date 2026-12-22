@@ -722,10 +722,11 @@ class LiveEngine:
                 )
 
         for side in getattr(decision, "signal_close_sides", []) or []:
-            self._close_side_at_market(
+            self._close_side(
                 side,
                 reason="SIGNAL",
                 fallback_price=decision.step_exit_price or (bid if side == 1 else ask),
+                exit_ts=int(now_ts if now_ts is not None else time.time()),
             )
 
         for fill in decision.fills:
