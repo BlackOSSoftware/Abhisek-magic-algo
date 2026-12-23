@@ -419,6 +419,38 @@ class LiveEngine:
                     chart_side = 0
         return chart_side
 
+    def _drop_arms_during_chart_signal(self, new_pending: list) -> list:
+        """
+        Trend Break: the chart never arms a second same-side signal while its
+        current one is still open. If the engine holds no leg on that side
+        (started / restarted / TF switched mid-trend), such an arm is a late
+        entry with no chart signal — drop it regardless of skip flags.
+        """
+        if not new_pending or self.strategy.strategy_mode != "trend_break" or self.settings.sim_mode:
+            return new_pending
+        st = self.strategy.state
+        try:
+            tm = self._trend_break_frame()
+            running = self._chart_running_side(tm.iloc[:-1]) if tm is not None else 0
+        except Exception as exc:
+            self._emit("chart_check_failed", {"error": str(exc)})
+            return new_pending
+        keep = []
+        for p in new_pending:
+            if p.side == running and not any(leg.side == p.side for leg in st.legs):
+                if st.pending.get(p.side) is p:
+                    st.pending[p.side] = None
+                st.signals_today = max(0, int(st.signals_today) - 1)
+                st.skip_trend_side = p.side
+                st.skip_from_chart = True
+                self._emit(
+                    "arm_blocked_chart_running",
+                    {"side": "BUY" if p.side == 1 else "SELL", "level": p.level, "bar_ts": p.bar_ts},
+                )
+                continue
+            keep.append(p)
+        return keep
+
     def _release_chart_skip(self) -> None:
         """Lift a start/side-ON skip once the chart signal it was guarding has exited."""
         st = self.strategy.state
@@ -693,6 +725,8 @@ class LiveEngine:
                 if not t or int(t) not in cancelled_tickets:
                     self._cancel_broker_pending(orphan)
             self.strategy.state.pending[side] = None
+
+        decision.new_pending = self._drop_arms_during_chart_signal(decision.new_pending)
 
         for p in decision.new_pending:
             self._emit(
