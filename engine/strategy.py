@@ -78,6 +78,7 @@ class StrategyState:
     need_touch_side: int = 0
     # Trend Break: chart signal already active on start — wait for opposite flip
     skip_trend_side: int = 0
+    skip_from_chart: bool = False
     # Last armed side idea — blocks dual same-side until EXIT/TG
     signal_side: int = 0
     # Consecutive bars with same Magic color (1 = first turning bar)
@@ -90,6 +91,7 @@ class StrategyState:
     step_count: int = 0
     signals_today: int = 0
     today_pnl: float = 0.0
+    today_system_pnl: float = 0.0
     sent_keys: set = field(default_factory=set)
 
     def reset_day(self, day_key: str) -> None:
@@ -98,6 +100,7 @@ class StrategyState:
         self.day_low = float("inf")
         self.signals_today = 0
         self.today_pnl = 0.0
+        self.today_system_pnl = 0.0
         # keep legs / pending across day if overnight; day H/L reset
 
 
@@ -549,7 +552,9 @@ class LiveStrategy:
         if st.need_touch_side != 0 and magic == magic and low <= magic <= high:
             # Price came back to the Magic line after TG → re-entries allowed again
             st.need_touch_side = 0
-        if (st.skip_trend_side == 1 and not st.is_bull) or (st.skip_trend_side == -1 and st.is_bull):
+        if not st.skip_from_chart and (
+            (st.skip_trend_side == 1 and not st.is_bull) or (st.skip_trend_side == -1 and st.is_bull)
+        ):
             st.skip_trend_side = 0
         # Stop stays active for any later candle until Magic flips colour.
         for side in (1, -1):

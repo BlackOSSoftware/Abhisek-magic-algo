@@ -169,6 +169,7 @@ class Queries:
                 SELECT
                   COUNT(*) AS trades,
                   COALESCE(SUM(pnl), 0) AS net_pnl,
+                  COALESCE(SUM(CASE WHEN reason != 'MANUAL' THEN pnl ELSE 0 END), 0) AS system_pnl,
                   COALESCE(SUM(CASE WHEN reason = 'TP' THEN 1 ELSE 0 END), 0) AS tp,
                   COALESCE(SUM(CASE WHEN reason = 'SL' THEN 1 ELSE 0 END), 0) AS sl,
                   COALESCE(SUM(CASE WHEN reason = 'STEP' THEN 1 ELSE 0 END), 0) AS step
@@ -183,6 +184,7 @@ class Queries:
                 SELECT
                   COUNT(*) AS trades,
                   COALESCE(SUM(pnl), 0) AS net_pnl,
+                  COALESCE(SUM(CASE WHEN reason != 'MANUAL' THEN pnl ELSE 0 END), 0) AS system_pnl,
                   COALESCE(SUM(CASE WHEN reason = 'TP' THEN 1 ELSE 0 END), 0) AS tp,
                   COALESCE(SUM(CASE WHEN reason = 'SL' THEN 1 ELSE 0 END), 0) AS sl,
                   COALESCE(SUM(CASE WHEN reason = 'STEP' THEN 1 ELSE 0 END), 0) AS step

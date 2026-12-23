@@ -56,6 +56,8 @@ class Settings(BaseModel):
     sell_lot: float = 0.01
     reentry_gap: float = 3.0
     profit_target: float = 15.0
+    # Auto-stop engine when today's SYSTEM profit (excludes MANUAL closes) reaches this ($); 0 = OFF
+    daily_profit_target: float = 0.0
     # Armed stop dies after this many strategy-TF bars if not filled (1 = next bar only)
     pending_expire_bars: int = 1
     point_value: float = 100.0

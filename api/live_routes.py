@@ -137,6 +137,14 @@ def put_settings(body: dict[str, Any]) -> dict:
         if not math.isfinite(val) or val <= 0:
             raise HTTPException(400, f"Invalid {key}")
         data[key] = val
+    if "daily_profit_target" in data and data["daily_profit_target"] is not None:
+        try:
+            dpt = float(data["daily_profit_target"])
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Invalid daily_profit_target")
+        if not math.isfinite(dpt) or dpt < 0:
+            raise HTTPException(400, "Invalid daily_profit_target")
+        data["daily_profit_target"] = dpt
     # Migrate legacy single lot → per-side if missing
     if "buy_lot" not in data and "lot" in data:
         data["buy_lot"] = data["lot"]
@@ -370,6 +378,7 @@ def clear_db(confirm: bool = False) -> dict:
     try:
         st = eng.strategy.state
         st.today_pnl = 0.0
+        st.today_system_pnl = 0.0
         st.tp_count = 0
         st.sl_count = 0
         st.step_count = 0

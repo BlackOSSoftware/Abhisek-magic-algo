@@ -419,6 +419,32 @@ class LiveEngine:
                     chart_side = 0
         return chart_side
 
+    def _release_chart_skip(self) -> None:
+        """Lift a start/side-ON skip once the chart signal it was guarding has exited."""
+        st = self.strategy.state
+        if not st.skip_from_chart or st.skip_trend_side == 0:
+            st.skip_from_chart = False
+            return
+        if self.strategy.strategy_mode != "trend_break" or self.settings.sim_mode:
+            return
+        try:
+            tm = self._trend_break_frame()
+            if tm is None:
+                return
+            running = self._chart_running_side(tm.iloc[:-1])
+        except Exception as exc:
+            self._emit("chart_check_failed", {"error": str(exc)})
+            return
+        if running == st.skip_trend_side:
+            return
+        side = st.skip_trend_side
+        st.skip_trend_side = 0
+        st.skip_from_chart = False
+        self._emit(
+            "trend_signal_done",
+            {"side": "BUY" if side == 1 else "SELL", "action": "take_next_signal"},
+        )
+
     def _restore_trend_break_pending(self) -> None:
         """
         Trend Break stops stay live across candles until Magic flips colour, so a
@@ -450,6 +476,7 @@ class LiveEngine:
         # do NOT enter late — wait for the next fresh signal (opposite flip).
         if self._chart_running_side(closed) == side:
             st.skip_trend_side = side
+            st.skip_from_chart = True
             self._emit(
                 "trend_already_active",
                 {"side": "BUY" if side == 1 else "SELL", "action": "wait_next_signal"},
@@ -586,6 +613,8 @@ class LiveEngine:
             today_pnl=self.strategy.state.today_pnl,
             engine_paused=self._paused or self.state.engine == EngineStatus.PAUSED,
         )
+
+        self._release_chart_skip()
 
         decision = self.strategy.on_closed_bar(
             bar_ts=bar_ts,
@@ -762,6 +791,52 @@ class LiveEngine:
             float_pnl += self.strategy.pnl_points(leg.side, leg.entry, px, leg.lot)
         self.state.update(floating_pnl=round(float_pnl, 2))
         self._refresh_state_from_strategy()
+        self._check_daily_profit_target(float_pnl)
+
+    def _check_daily_profit_target(self, float_pnl: float = 0.0) -> None:
+        """Auto-stop engine once today's SYSTEM profit (excluding MANUAL closes) hits target."""
+        if self.state.engine != EngineStatus.RUNNING:
+            return
+        target = float(getattr(self.settings, "daily_profit_target", 0.0) or 0.0)
+        if target <= 0:
+            return
+        sys_pnl = float(self.strategy.state.today_system_pnl)
+        total_sys = sys_pnl + float(float_pnl)
+        if total_sys < target:
+            return
+        self._emit(
+            "daily_profit_target_hit",
+            {
+                "target": round(target, 2),
+                "system_pnl": round(sys_pnl, 2),
+                "floating_pnl": round(float(float_pnl), 2),
+                "total": round(total_sys, 2),
+            },
+        )
+        # Close open system positions + cancel all pending stops, then STOP engine
+        if self.strategy.state.legs:
+            self.state.set_engine(EngineStatus.FLATTENING)
+            if not self.settings.sim_mode:
+                self.broker.close_all_magic()
+            for leg in list(self.strategy.state.legs):
+                px = self.state.bid or leg.entry
+                if leg.side == -1 and self.state.ask:
+                    px = self.state.ask
+                self._close_leg(
+                    {"ticket": leg.ticket, "side": leg.side, "price": px, "reason": "TP"}
+                )
+        for side in (1, -1):
+            p = self.strategy.state.pending.get(side)
+            if p is not None:
+                self._cancel_broker_pending(p)
+            elif not self.settings.sim_mode:
+                self.broker.cancel_pending_side(side)
+        self.strategy.state.pending = {1: None, -1: None}
+        self._paused = True
+        self.state.set_engine(EngineStatus.STOPPED)
+        self._refresh_state_from_strategy()
+        self._publish()
+        self._emit("stop", {"reason": "daily_profit_target"})
 
     def _pending_sl_tp(self, side: int, level: float, p=None) -> tuple[float, float]:
         # Manual SL uses points from entry/breakout level (not absolute price)
@@ -1145,6 +1220,8 @@ class LiveEngine:
 
         pnl = self.strategy.pnl_points(leg.side, leg.entry, price, leg.lot)
         self.strategy.state.today_pnl += pnl
+        if reason != "MANUAL":
+            self.strategy.state.today_system_pnl += pnl
         if reason == "TP":
             self.strategy.state.tp_count += 1
             if self.strategy.strategy_mode == "trend_break":
@@ -1152,6 +1229,7 @@ class LiveEngine:
         elif reason == "MANUAL":
             if self.strategy.strategy_mode == "trend_break":
                 self.strategy.state.skip_trend_side = int(leg.side)
+                self.strategy.state.skip_from_chart = False
         elif reason == "SL":
             self.strategy.state.sl_count += 1
         elif reason == "STEP":
@@ -1715,6 +1793,7 @@ class LiveEngine:
                         )
                         continue
                     st.skip_trend_side = side
+                    st.skip_from_chart = True
                     p = st.pending.get(side)
                     if p is not None:
                         self._cancel_broker_pending(p)
@@ -1855,6 +1934,7 @@ class LiveEngine:
             q = Queries(self.settings.db_path)
             stats = q.today_pnl(str(day))
             self.strategy.state.today_pnl = float(stats.get("net_pnl") or 0.0)
+            self.strategy.state.today_system_pnl = float(stats.get("system_pnl") or 0.0)
             self.strategy.state.tp_count = int(stats.get("tp") or 0)
             self.strategy.state.sl_count = int(stats.get("sl") or 0)
             self.strategy.state.step_count = int(stats.get("step") or 0)

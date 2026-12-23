@@ -48,6 +48,7 @@ const defaults: StrategySettings = {
   sell_sl_manual: null,
   tp_mode: "fixed_points",
   profit_target: 15,
+  daily_profit_target: 0,
   tp_manual_price: null,
   reentry_gap: 3,
   max_buy_legs: 9999,
@@ -415,10 +416,28 @@ export default function StrategyPage() {
               type="number"
               className={clsx(inputCls, isReverseOnly && "opacity-50 cursor-not-allowed")}
               disabled={isReverseOnly}
-              value={form.profit_target}
+              value={form.profit_target || ""}
               onChange={(e) => {
-                set("profit_target", Number(e.target.value));
+                const raw = e.target.value;
+                set("profit_target", raw === "" ? 0 : Number(raw));
                 set("tp_mode", "fixed_points");
+              }}
+            />
+          </Field>
+          <Field
+            label="Daily Profit Target ($)"
+            hint="0 = OFF · System trades only (ignores manual closes) · Auto-stops engine"
+          >
+            <input
+              type="number"
+              min="0"
+              step="1"
+              placeholder="0 (OFF)"
+              className={inputCls}
+              value={form.daily_profit_target ? form.daily_profit_target : ""}
+              onChange={(e) => {
+                const raw = e.target.value;
+                set("daily_profit_target", raw === "" ? 0 : Math.max(0, Number(raw) || 0));
               }}
             />
           </Field>
@@ -445,8 +464,11 @@ export default function StrategyPage() {
                   min="0.1"
                   className={inputCls}
                   placeholder="e.g. 15"
-                  value={form.buy_sl_manual ?? ""}
-                  onChange={(e) => set("buy_sl_manual", Number(e.target.value))}
+                  value={form.buy_sl_manual || ""}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    set("buy_sl_manual", raw === "" ? null : Number(raw));
+                  }}
                 />
               </Field>
             ) : (
@@ -475,8 +497,11 @@ export default function StrategyPage() {
                   min="0.1"
                   className={inputCls}
                   placeholder="e.g. 15"
-                  value={form.sell_sl_manual ?? ""}
-                  onChange={(e) => set("sell_sl_manual", Number(e.target.value))}
+                  value={form.sell_sl_manual || ""}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    set("sell_sl_manual", raw === "" ? null : Number(raw));
+                  }}
                 />
               </Field>
             ) : (
@@ -569,8 +594,11 @@ function SideRow({
         max="20"
         className={inputCls}
         disabled={!enabled}
-        value={lot ?? ""}
-        onChange={(e) => onLot(Number(e.target.value))}
+        value={lot || ""}
+        onChange={(e) => {
+          const raw = e.target.value;
+          onLot(raw === "" ? 0 : Number(raw));
+        }}
       />
     </div>
   );

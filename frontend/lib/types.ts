@@ -96,6 +96,7 @@ export type StrategySettings = {
   sell_sl_manual?: number | null;
   tp_mode: string;
   profit_target: number;
+  daily_profit_target?: number;
   tp_manual_price?: number | null;
   reentry_gap: number;
   max_buy_legs: number;
