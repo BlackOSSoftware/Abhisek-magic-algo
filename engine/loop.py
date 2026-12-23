@@ -101,6 +101,19 @@ class LiveEngine:
     def bar_seconds(self) -> int:
         return timeframe_seconds(self.strategy_timeframe())
 
+    def _d1_extremes(self) -> Optional[tuple[float, float]]:
+        """Live day high/low = today's forming MT5 D1 candle."""
+        if self.settings.sim_mode:
+            return None
+        try:
+            d1 = self.broker.copy_rates("D1", bars=1)
+        except Exception:
+            return None
+        if d1 is None or d1.empty:
+            return None
+        last = d1.iloc[-1]
+        return float(last["high"]), float(last["low"])
+
     def _copy_strategy_rates(self, bars: int = 500) -> pd.DataFrame:
         """OHLC for the configured strategy timeframe (Magic + arms)."""
         tf = self.strategy_timeframe()
@@ -207,8 +220,13 @@ class LiveEngine:
                                                 self._restore_today_stats_from_db()
                                             except Exception:
                                                 pass
-                                        self.strategy.state.day_high = float(today["high"].max())
-                                        self.strategy.state.day_low = float(today["low"].min())
+                                        d1 = self._d1_extremes()
+                                        hi, lo = d1 if d1 is not None else (
+                                            float(today["high"].max()),
+                                            float(today["low"].min()),
+                                        )
+                                        self.strategy.state.day_high = hi
+                                        self.strategy.state.day_low = lo
                                         self.state.update(
                                             day_key=day,
                                             day_high=self.strategy.state.day_high,
@@ -351,6 +369,9 @@ class LiveEngine:
                     self.strategy.state.day_high = float(today["high"].max())
                     self.strategy.state.day_low = float(today["low"].min())
             self._chart_cache = closed.tail(500).copy()
+        d1 = self._d1_extremes()
+        if d1 is not None:
+            self.strategy.state.day_high, self.strategy.state.day_low = d1
 
         # Pull open positions + adopt working magic pendings.
         # Clearing stops on cold start caused live misses (17:51 SELL cancelled
@@ -2224,8 +2245,11 @@ class LiveEngine:
             today = closed[days == day]
             if today.empty:
                 return out
-            day_high = float(today["high"].max())
-            day_low = float(today["low"].min())
+            d1 = self._d1_extremes()
+            day_high, day_low = d1 if d1 is not None else (
+                float(today["high"].max()),
+                float(today["low"].min()),
+            )
             # keep strategy state in sync for SL preview even if engine stopped
             if self.strategy.state.day_key != day:
                 self.strategy.state.reset_day(day)
