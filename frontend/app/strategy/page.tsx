@@ -604,11 +604,12 @@ function SideRow({
   );
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
     <label className="block space-y-1 min-w-0">
       <span className="text-xs text-muted">{label}</span>
       {children}
+      {hint && <span className="block text-[11px] text-muted/80">{hint}</span>}
     </label>
   );
 }
