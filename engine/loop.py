@@ -5,6 +5,7 @@ Hot path: no DB awaits, no HTTP, snapshot fire-and-forget.
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
 import time
@@ -113,6 +114,25 @@ class LiveEngine:
             return None
         last = d1.iloc[-1]
         return float(last["high"]), float(last["low"])
+
+    def _update_day_extremes_from_tick(self, bid: Optional[float]) -> None:
+        """Instantly expand day_high / day_low on live ticks (0ms delay)."""
+        if bid is None:
+            return
+        px = float(bid)
+        if not math.isfinite(px) or px <= 0:
+            return
+        with self._state_lock:
+            st = self.strategy.state
+            changed = False
+            if math.isfinite(st.day_high) and px > st.day_high:
+                st.day_high = px
+                changed = True
+            if math.isfinite(st.day_low) and px < st.day_low:
+                st.day_low = px
+                changed = True
+            if changed:
+                self.state.update(day_high=st.day_high, day_low=st.day_low)
 
     def _copy_strategy_rates(self, bars: int = 500) -> pd.DataFrame:
         """OHLC for the configured strategy timeframe (Magic + arms)."""
@@ -610,6 +630,7 @@ class LiveEngine:
 
         tick = self.broker.tick()
         if tick:
+            self._update_day_extremes_from_tick(tick.get("bid"))
             self.state.update(
                 bid=tick["bid"],
                 ask=tick["ask"],
@@ -2162,6 +2183,8 @@ class LiveEngine:
                     tick = self.broker.tick()
                 except Exception:
                     pass
+            if tick:
+                self._update_day_extremes_from_tick(tick.get("bid"))
             self.state.update(
                 mt5_connected=True,
                 broker_connected=True,
